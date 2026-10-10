@@ -165,12 +165,34 @@ function saveDbConfig(rootDir, cfg) {
   return { success: true, path: target };
 }
 
+// Deletes the per-machine user config so the next launch falls through to the
+// first-run setup dialog. Used by the login-screen recovery flow when the
+// stored password is wrong. Never touches the packaged defaults.
+function deleteUserConfig() {
+  const target = userConfigPath();
+  if (!target) {
+    return { success: false, error: 'LOCALAPPDATA is not set; cannot locate the database configuration.' };
+  }
+  try {
+    if (fs.existsSync(target)) fs.unlinkSync(target);
+  } catch (err) {
+    return { success: false, error: 'Could not delete the database configuration file: ' + err.message };
+  }
+  // Drop the deleted values from this process too (a relaunch normally follows,
+  // but never leave a stale password in memory).
+  for (const key of SETUP_FORCED_KEYS) {
+    try { delete process.env[key]; } catch (_) {}
+  }
+  return { success: true, path: target };
+}
+
 module.exports = {
   CONFIG_FILENAME,
   SETUP_FORCED_KEYS,
   applyConfig,
   loadDbConfig,
   saveDbConfig,
+  deleteUserConfig,
   hasUsableDbConfig,
   userConfigPath,
   packagedConfigPath

@@ -173,6 +173,9 @@
           <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
             <button type="button" id="copyReportBtn" class="login-btn" style="flex:1;min-width:130px">Copy Report</button>
           </div>
+          <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+            <button type="button" id="resetDbBtn" class="login-btn" style="flex:1;min-width:130px;display:none;background:#B45309" title="Delete the saved database connection and restart into the database setup dialog">Reset database settings</button>
+          </div>
           <div class="login-error" id="diagMsg" style="display:none;margin-top:8px"></div>
         </div>
       </div>
@@ -371,10 +374,29 @@
         const lines = [];
         for (const k in r) lines.push(k + ': ' + r[k]);
         ta.value = lines.join('\n');
+        // Offer recovery when the stored connection is broken: resetting
+        // deletes the saved config and restarts into the database setup
+        // dialog, where the corrected password is test-connected before save.
+        const resetBtn = document.getElementById('resetDbBtn');
+        if (resetBtn) resetBtn.style.display = (!report.reachable) ? 'block' : 'none';
       } catch (err) {
         fail((err && err.message) || String(err));
       }
     }
+
+    document.getElementById('resetDbBtn').addEventListener('click', async function () {
+      if (!window.api || !window.api.resetDbConfig) { showError('Reset is not supported by this app version.'); return; }
+      const ok = confirm('Delete the saved database connection and restart into database setup?\n\nYou will need the correct PostgreSQL password to set it up again.');
+      if (!ok) return;
+      showError('Clearing saved settings and restarting into database setup...');
+      try {
+        const res = await window.api.resetDbConfig();
+        if (!res || !res.success) showError((res && res.error) || 'Reset failed.');
+        // On success the app relaunches itself into the setup dialog.
+      } catch (err) {
+        showError((err && err.message) || 'Reset failed.');
+      }
+    });
 
     document.getElementById('copyReportBtn').addEventListener('click', function () {
       const ta = document.getElementById('diagnoseReport');

@@ -3,7 +3,7 @@ require('dotenv').config();
 // Load the database configuration chain before requiring ./src/js/database and
 // ./src/js/auto-postgres, since auto-postgres reads DB_PORT/PG_BIN_DIR/PG_DATA_DIR
 // at module load time. See src/js/db-config.js for the precedence rules.
-const { loadDbConfig, hasUsableDbConfig, saveDbConfig } = require('./src/js/db-config');
+const { loadDbConfig, hasUsableDbConfig, saveDbConfig, deleteUserConfig } = require('./src/js/db-config');
 loadDbConfig(__dirname);
 
 const { app, BrowserWindow, ipcMain } = require('electron');
@@ -534,6 +534,10 @@ async function continueStartup() {
   // Register address/PSGC IPC handlers (must happen before window creation)
   registerAddressIPCHandlers();
   registerPsgcIPCHandlers();
+  // Login-screen recovery: lets Diagnose reset a wrong stored password back
+  // to the first-run setup. Safe post-login too: the handler itself refuses
+  // while any session is authenticated.
+  registerDbResetHandler();
 
   try {
     const pool = db.getPool();
@@ -773,11 +777,48 @@ function classifySetupError(error, cfg) {
   return maskSqlError(error);
 }
 
+let dbResetHandlerRegistered = false;
+function registerDbResetHandler() {
+  // Recovery entry point for the login screen's Diagnose panel: deletes the
+  // per-machine config so the next launch falls through to the first-run
+  // setup dialog (which re-verifies any new password with a live test
+  // connection before saving).
+  //
+  // Deliberately narrow, unlike the removed `db:resetDefaultLogin` handler:
+  // it touches NO credentials and grants NOTHING by itself. It refuses while
+  // anyone is authenticated (sessions map non-empty), so it is only usable
+  // pre-login, and the setup it leads to cannot save without a working
+  // database password.
+  if (dbResetHandlerRegistered) return;
+  dbResetHandlerRegistered = true;
+
+  ipcMain.handle('dbsetup:reset', async (event) => {
+    try {
+      if (sessions && sessions.size > 0) {
+        return { success: false, error: 'Someone is currently signed in. Sign out on all windows first, then reset.' };
+      }
+    } catch (_) {}
+    const removed = deleteUserConfig();
+    if (!removed.success) return removed;
+    try { db.resetPool(); } catch (_) { /* pool was never created */ }
+    mainLog('[SETUP] database configuration reset from login screen; relaunching into first-run setup');
+    try {
+      app.relaunch();
+      app.quit();
+    } catch (e) {
+      return { success: false, error: 'Configuration cleared but the app could not restart automatically. Please close and reopen GoldenHope.' };
+    }
+    return { success: true };
+  });
+}
+
 function registerDbSetupIPCHandlers() {
   // ipcMain.handle() throws if a channel is registered twice, and this function
   // is reachable from both the startup gate and the macOS activate handler.
   if (dbSetupHandlersRegistered) return;
   dbSetupHandlersRegistered = true;
+
+  registerDbResetHandler();
 
   ipcMain.handle('dbsetup:defaults', () => ({ success: true, defaults: dbSetupDefaults() }));
 
