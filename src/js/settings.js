@@ -1101,17 +1101,21 @@ function changeLogsPage(delta) {
 
 async function loadActivityLogs() {
   const tbody = document.getElementById('activityLogsBody');
+  if (!tbody) return;
   const search = document.getElementById('logSearch')?.value?.trim() || '';
   const action = document.getElementById('logActionFilter')?.value || '';
   const dateFrom = document.getElementById('logDateFrom')?.value || '';
   const dateTo = document.getElementById('logDateTo')?.value || '';
 
   const result = await window.api.getActivityLogs({ search, action, dateFrom, dateTo, page: logsPage, pageSize: logsPageSize });
+  if (!document.body.contains(tbody)) return; // navigated away mid-request
   if (!result.success || result.data.length === 0) {
     tbody.innerHTML = '<tr><td colspan="6" class="text-center" style="color:var(--text-light)">No activities logged</td></tr>';
-    document.getElementById('logsPageInfo').textContent = 'Page 1 of 1';
-    document.getElementById('logsPrevBtn').disabled = true;
-    document.getElementById('logsNextBtn').disabled = true;
+    setText('logsPageInfo', 'Page 1 of 1');
+    const prevBtn0 = document.getElementById('logsPrevBtn');
+    const nextBtn0 = document.getElementById('logsNextBtn');
+    if (prevBtn0) prevBtn0.disabled = true;
+    if (nextBtn0) nextBtn0.disabled = true;
     return;
   }
 
@@ -1133,9 +1137,11 @@ async function loadActivityLogs() {
     </tr>`;
   }).join('');
 
-  document.getElementById('logsPageInfo').textContent = `Page ${logsPage} of ${totalPages}`;
-  document.getElementById('logsPrevBtn').disabled = logsPage <= 1;
-  document.getElementById('logsNextBtn').disabled = logsPage >= totalPages;
+  setText('logsPageInfo', `Page ${logsPage} of ${totalPages}`);
+  const prevBtn = document.getElementById('logsPrevBtn');
+  const nextBtn = document.getElementById('logsNextBtn');
+  if (prevBtn) prevBtn.disabled = logsPage <= 1;
+  if (nextBtn) nextBtn.disabled = logsPage >= totalPages;
 }
 
 async function backupDatabase() {

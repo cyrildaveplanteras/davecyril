@@ -111,6 +111,7 @@ async function psgcShowImportLogs() {
   try {
     const result = await window.api.getPsgcImportLogs();
     const content = document.getElementById('psgcImportLogsContent');
+    if (!content) return;
     if (result.success && result.data.length > 0) {
       content.innerHTML = `<table class="table table-striped">
         <thead><tr><th>Date</th><th>Status</th><th>Provinces</th><th>Municipalities</th><th>Barangays</th><th>Skipped</th><th>Errors</th></tr></thead>
@@ -128,7 +129,7 @@ async function psgcShowImportLogs() {
       content.innerHTML = '<p style="color:var(--text-light)">No import logs found.</p>';
     }
   } catch (e) {
-    document.getElementById('psgcImportLogsContent').innerHTML = `<p style="color:#DC2626">Error: ${escapeHtml(e.message)}</p>`;
+    setInnerHTML('psgcImportLogsContent', `<p style="color:#DC2626">Error: ${escapeHtml(e.message)}</p>`);
   }
 }
 
@@ -138,6 +139,7 @@ async function psgcShowMigrationLogs() {
   try {
     const result = await window.api.getPsgcMigrationLogs();
     const content = document.getElementById('psgcMigrationLogsContent');
+    if (!content) return;
     if (result.success && result.data.length > 0) {
       content.innerHTML = `<table class="table table-striped">
         <thead><tr><th>Date</th><th>Member ID</th><th>Status</th><th>Notes</th></tr></thead>
@@ -152,7 +154,7 @@ async function psgcShowMigrationLogs() {
       content.innerHTML = '<p style="color:var(--text-light)">No migration logs found.</p>';
     }
   } catch (e) {
-    document.getElementById('psgcMigrationLogsContent').innerHTML = `<p style="color:#DC2626">Error: ${escapeHtml(e.message)}</p>`;
+    setInnerHTML('psgcMigrationLogsContent', `<p style="color:#DC2626">Error: ${escapeHtml(e.message)}</p>`);
   }
 }
 
@@ -162,6 +164,7 @@ async function psgcShowAuditLogs() {
   try {
     const result = await window.api.getPsgcAuditLogs();
     const content = document.getElementById('psgcAuditLogsContent');
+    if (!content) return;
     if (result.success && result.data.length > 0) {
       content.innerHTML = `<table class="table table-striped">
         <thead><tr><th>Date</th><th>User</th><th>Action</th><th>Description</th><th>Records</th></tr></thead>
@@ -177,7 +180,7 @@ async function psgcShowAuditLogs() {
       content.innerHTML = '<p style="color:var(--text-light)">No audit logs found.</p>';
     }
   } catch (e) {
-    document.getElementById('psgcAuditLogsContent').innerHTML = `<p style="color:#DC2626">Error: ${escapeHtml(e.message)}</p>`;
+    setInnerHTML('psgcAuditLogsContent', `<p style="color:#DC2626">Error: ${escapeHtml(e.message)}</p>`);
   }
 }
 
@@ -187,6 +190,7 @@ async function psgcShowDuplicates() {
   try {
     const result = await window.api.getPsgcDuplicateRecords();
     const content = document.getElementById('psgcDupsContent');
+    if (!content) return;
     if (result.success) {
       let html = '';
       const munDups = result.data.municipalityDuplicates || [];
@@ -210,7 +214,7 @@ async function psgcShowDuplicates() {
       content.innerHTML = `<p style="color:#DC2626">Error: ${escapeHtml(result.error)}</p>`;
     }
   } catch (e) {
-    document.getElementById('psgcDupsContent').innerHTML = `<p style="color:#DC2626">Error: ${escapeHtml(e.message)}</p>`;
+    setInnerHTML('psgcDupsContent', `<p style="color:#DC2626">Error: ${escapeHtml(e.message)}</p>`);
   }
 }
 
@@ -231,21 +235,25 @@ async function psgcBrowseData() {
     const provResult = await window.api.getProvinces();
     if (provResult.success) {
       const sel = document.getElementById('psgcBrowseProvince');
-      provResult.data.sort((a, b) => a.name.localeCompare(b.name)).forEach(p => {
-        sel.innerHTML += `<option value="${p.id}">${escapeHtml(p.name)} (${p.psgc_code || ''})</option>`;
-      });
+      if (sel) {
+        provResult.data.sort((a, b) => a.name.localeCompare(b.name)).forEach(p => {
+          sel.innerHTML += `<option value="${p.id}">${escapeHtml(p.name)} (${p.psgc_code || ''})</option>`;
+        });
+      }
     }
   } catch (e) {
-    document.getElementById('psgcBrowseContent').innerHTML = `<p style="color:#DC2626">Error: ${escapeHtml(e.message)}</p>`;
+    setInnerHTML('psgcBrowseContent', `<p style="color:#DC2626">Error: ${escapeHtml(e.message)}</p>`);
   }
 }
 
 async function psgcBrowseLoadMunicipalities(provinceId) {
   const content = document.getElementById('psgcBrowseContent');
+  if (!content) return;
   if (!provinceId) { content.innerHTML = '<p style="color:var(--text-light)">Select a province to view municipalities and barangays.</p>'; return; }
   content.innerHTML = '<div class="spinner"></div><p>Loading...</p>';
   try {
     const munResult = await window.api.getMunicipalities(provinceId);
+    if (!document.body.contains(content)) return;
     if (!munResult.success) { content.innerHTML = `<p style="color:#DC2626">Error: ${escapeHtml(munResult.error)}</p>`; return; }
     const sorted = munResult.data.sort((a, b) => a.name.localeCompare(b.name));
     if (sorted.length === 0) { content.innerHTML = '<p style="color:var(--text-light)">No municipalities found for this province.</p>'; return; }
@@ -269,9 +277,11 @@ async function psgcBrowseLoadMunicipalities(provinceId) {
 
 async function psgcBrowseShowBarangays(municipalityId, municipalityName) {
   const content = document.getElementById('psgcBrowseContent');
+  if (!content) return;
   content.innerHTML = `<p><a href="#" onclick="psgcBrowseLoadMunicipalities(document.getElementById('psgcBrowseProvince').value);return false">&larr; Back to municipalities</a></p><div class="spinner"></div><p>Loading barangays...</p>`;
   try {
     const result = await window.api.getBarangays(municipalityId);
+    if (!document.body.contains(content)) return;
     if (!result.success) { content.innerHTML = `<p style="color:#DC2626">Error: ${escapeHtml(result.error)}</p>`; return; }
     const sorted = (result.data || []).sort((a, b) => a.name.localeCompare(b.name));
     let html = `<h4 style="margin:0 0 8px">Barangays of ${escapeHtml(municipalityName)}</h4>`;

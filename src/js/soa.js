@@ -181,11 +181,20 @@ async function loadSOAData(memberId) {
   document.getElementById('soaContent').style.display = 'none';
 
   const result = await window.api.getSOA(memberId);
+
+  // The user may have navigated away while the request was in flight; in that
+  // case the SOA nodes are gone and every write below would throw.
+  const skeleton = document.getElementById('soaSkeleton');
+  const content = document.getElementById('soaContent');
+  if (!skeleton || !content) return;
+
   if (!result.success) {
-    document.getElementById('soaSkeleton').style.display = 'none';
-    document.getElementById('soaContent').style.display = 'block';
-    document.getElementById('soaTableWrapper').style.display = 'none';
-    document.getElementById('soaErrorState').style.display = 'block';
+    skeleton.style.display = 'none';
+    content.style.display = 'block';
+    const tableWrapper = document.getElementById('soaTableWrapper');
+    const errorState = document.getElementById('soaErrorState');
+    if (tableWrapper) tableWrapper.style.display = 'none';
+    if (errorState) errorState.style.display = 'block';
     showToast('Unable to load Statement of Account: ' + result.error, 'error');
     return;
   }
@@ -196,16 +205,18 @@ async function loadSOAData(memberId) {
 
   fillMemberInfo(result.member);
   const benefitEl = document.getElementById('soaDeathBenefit');
-  const benefit = result.deathBenefit || 0;
-  const memberStatus = result.membershipStatus;
-  if (benefit >= 50000) {
-    benefitEl.innerHTML = '<span class="badge badge-success" style="background:rgba(16,185,129,0.12);color:#059669;font-weight:700">Eligible for ₱50,000</span>';
-  } else if (benefit >= 20000) {
-    benefitEl.innerHTML = '<span class="badge badge-success" style="background:rgba(16,185,129,0.12);color:#059669;font-weight:700">Eligible for ₱20,000</span>';
-  } else if (memberStatus?.trim()?.toLowerCase() === 'regular') {
-    benefitEl.innerHTML = '<span class="badge badge-inactive" style="background:#F1F5F9;color:#64748B">Not eligible</span>';
-  } else {
-    benefitEl.innerHTML = '<span class="badge badge-inactive" style="background:#F1F5F9;color:#64748B">Not eligible - Regular membership required</span>';
+  if (benefitEl) {
+    const benefit = result.deathBenefit || 0;
+    const memberStatus = result.membershipStatus;
+    if (benefit >= 50000) {
+      benefitEl.innerHTML = '<span class="badge badge-success" style="background:rgba(16,185,129,0.12);color:#059669;font-weight:700">Eligible for ₱50,000</span>';
+    } else if (benefit >= 20000) {
+      benefitEl.innerHTML = '<span class="badge badge-success" style="background:rgba(16,185,129,0.12);color:#059669;font-weight:700">Eligible for ₱20,000</span>';
+    } else if (memberStatus?.trim()?.toLowerCase() === 'regular') {
+      benefitEl.innerHTML = '<span class="badge badge-inactive" style="background:#F1F5F9;color:#64748B">Not eligible</span>';
+    } else {
+      benefitEl.innerHTML = '<span class="badge badge-inactive" style="background:#F1F5F9;color:#64748B">Not eligible - Regular membership required</span>';
+    }
   }
 
   const balanceEl = document.getElementById('soaMSCBalance');
@@ -215,11 +226,13 @@ async function loadSOAData(memberId) {
   }
 
   const now = new Date();
-  document.getElementById('soaGenDate').textContent = formatDateTime(fmtLocalDate(now));
+  setText('soaGenDate', formatDateTime(fmtLocalDate(now)));
 
   const searchInput = document.getElementById('soaSearchInput');
-  searchInput.removeEventListener('input', soaSearchHandler);
-  searchInput.addEventListener('input', soaSearchHandler);
+  if (searchInput) {
+    searchInput.removeEventListener('input', soaSearchHandler);
+    searchInput.addEventListener('input', soaSearchHandler);
+  }
 
   const statusValueEl = document.getElementById('soaStatusFilterValue');
   if (statusValueEl) {
@@ -233,22 +246,21 @@ async function loadSOAData(memberId) {
     statusValueEl.textContent = result.member.member_status || 'Active';
   }
 
-  document.getElementById('soaSkeleton').style.display = 'none';
-  document.getElementById('soaContent').style.display = 'block';
+  skeleton.style.display = 'none';
+  content.style.display = 'block';
 
   loadSOATransactions();
 }
 
 function fillMemberInfo(m) {
-  document.getElementById('soaName').textContent = m.full_name || '-';
-  document.getElementById('soaSCNo').textContent = m.af_no || '-';
-  document.getElementById('soaAge').textContent = m.age || '-';
-  document.getElementById('soaGender').textContent = m.gender || '-';
-  document.getElementById('soaAddress').textContent = m.address || '-';
-  document.getElementById('soaRep').textContent = m.family_rep_name || '-';
-  document.getElementById('soaContact').textContent = m.contact_no || '-';
-  const regDate = m.registration_date ? formatDate(m.registration_date) : '-';
-  document.getElementById('soaDateReg').textContent = regDate;
+  setText('soaName', m.full_name || '-');
+  setText('soaSCNo', m.af_no || '-');
+  setText('soaAge', m.age || '-');
+  setText('soaGender', m.gender || '-');
+  setText('soaAddress', m.address || '-');
+  setText('soaRep', m.family_rep_name || '-');
+  setText('soaContact', m.contact_no || '-');
+  setText('soaDateReg', m.registration_date ? formatDate(m.registration_date) : '-');
 
   const status = m.member_status || 'Active';
   const badgeClass = {
@@ -257,19 +269,19 @@ function fillMemberInfo(m) {
     'Suspended': 'badge-pending',
     'Deceased': 'badge-deceased'
   }[status] || 'badge-active';
-  document.getElementById('soaStatus').innerHTML = `<span class="badge ${badgeClass}">${escapeHtml(status)}</span>`;
+  setInnerHTML('soaStatus', `<span class="badge ${badgeClass}">${escapeHtml(status)}</span>`);
 
   const memType = m.membership_status || 'Regular';
   const memTypeBadge = memType === 'Honorary'
     ? `<span style="background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.2);border-radius:4px;padding:2px 8px;font-size:11px;font-weight:600;color:#D97706">Honorary</span>`
     : `<span style="background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.2);border-radius:4px;padding:2px 8px;font-size:11px;font-weight:600;color:#059669">Regular</span>`;
-  document.getElementById('soaMembershipType').innerHTML = memTypeBadge;
+  setInnerHTML('soaMembershipType', memTypeBadge);
 }
 
 function updateDeathStats(stats) {
-  document.getElementById('soaDeathTotal').textContent = stats?.Total || 0;
-  document.getElementById('soaDeathCurYear').textContent = stats?.CurrentYear || 0;
-  document.getElementById('soaDeathPrevYear').textContent = stats?.PreviousYear || 0;
+  setText('soaDeathTotal', stats?.Total || 0);
+  setText('soaDeathCurYear', stats?.CurrentYear || 0);
+  setText('soaDeathPrevYear', stats?.PreviousYear || 0);
 }
 
 async function loadSOATransactions() {
@@ -281,6 +293,7 @@ async function loadSOATransactions() {
   const emptyState = document.getElementById('soaEmptyState');
   const errorState = document.getElementById('soaErrorState');
   const tableWrapper = document.getElementById('soaTableWrapper');
+  if (!tbody || !emptyState || !errorState || !tableWrapper) return;
 
   tbody.innerHTML = '<tr><td colspan="8" class="text-center" style="padding:40px;color:var(--text-light)"><div class="spinner" style="margin:0 auto"></div></td></tr>';
   emptyState.style.display = 'none';
@@ -292,6 +305,9 @@ async function loadSOATransactions() {
     pageSize: soaTransactionState.pageSize,
     search: soaTransactionState.search
   });
+
+  // Navigation may have happened while the request was in flight.
+  if (!document.body.contains(tbody)) return;
 
   if (!result.success) {
     tbody.innerHTML = '<tr><td colspan="8" class="text-center" style="padding:40px;color:var(--danger)">Error loading transactions</td></tr>';
@@ -339,6 +355,7 @@ async function loadSOATransactions() {
 
 function renderSOAPagination(total, page, totalPages) {
   const el = document.getElementById('soaPagination');
+  if (!el) return;
   if (!total || total <= 0) {
     el.innerHTML = '';
     return;
@@ -405,7 +422,7 @@ async function printStatement() {
   const status = member.member_status || 'Active';
 
   const result = await window.api.getSOATransactions(member.Id, { page: 1, pageSize: 500 });
-  const rows = result.success && result.data.length > 0
+  const rows = result.success && result.data && result.data.length > 0
     ? result.data.map(t => `
       <tr>
         <td>${escapeHtml(t.xf_no || '')}</td>
@@ -420,6 +437,10 @@ async function printStatement() {
     : '<tr><td colspan="8" style="text-align:center;color:#94A3B8">No transactions found</td></tr>';
 
   const printWin = window.open('', '_blank');
+  if (!printWin) {
+    showToast('Popup blocked. Please allow popups for this window and try again.', 'error');
+    return;
+  }
   printWin.document.write(`
     <html><head><title>SOA - ${escapeHtml(member.full_name)}</title>
     <style>

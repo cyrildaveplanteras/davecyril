@@ -40,6 +40,11 @@ const RELIGION_LIST = [
 
 let editingMemberId = null;
 
+// Incremented on every render entry so a stale async render that resumes after
+// the user navigated elsewhere can never overwrite the current page (or write
+// to nodes that no longer exist -> "Cannot set properties of null").
+let _memberRegSeq = 0;
+
 let regionList = [];
 let provinceList = [];
 let defaultRegionId = null;
@@ -47,9 +52,12 @@ let defaultProvinceId = null;
 let defaultProvinceName = 'Zamboanga del Norte';
 
 async function renderMemberRegistration(member = null) {
+  const mySeq = ++_memberRegSeq;
   const isEditing = !!member;
   editingMemberId = isEditing ? member.Id : null;
   const area = document.getElementById('contentArea');
+  if (!area) return;
+  const stillCurrent = () => mySeq === _memberRegSeq && document.body.contains(area);
   let barangayCoords = [];
   let salesCoords = [];
   let branches = [];
@@ -85,6 +93,7 @@ async function renderMemberRegistration(member = null) {
   } catch (err) {
     showToast(err.message || 'Failed to load coordinators/branches/regions', 'error');
   }
+  if (!stillCurrent()) return;
 
   let afNo = '';
   let regDate = '';
@@ -101,6 +110,7 @@ async function renderMemberRegistration(member = null) {
     }
     regDate = fmtLocalDate();
   }
+  if (!stillCurrent()) return;
 
   const membershipStatus = isEditing ? (member.MembershipStatus || member.membership_status || 'Regular') : 'Regular';
   const _rules = (typeof window !== 'undefined' && window.BusinessRules) ? window.BusinessRules : null;
@@ -315,8 +325,9 @@ async function renderMemberRegistration(member = null) {
     onMembershipStatusChange();
   }
   if (isEditing) {
-    document.getElementById('pageTitle').textContent = 'Member Registration';
-    document.getElementById('pageSubtitle').textContent = `Editing: ${fullName}`;
+    setText('pageTitle', 'Member Registration');
+    const sub = document.getElementById('pageSubtitle');
+    if (sub) sub.textContent = `Editing: ${fullName}`;
     window.scrollTo(0, 0);
   }
 }
@@ -333,14 +344,16 @@ async function loadHonoraryProgress(memberId) {
 }
 
 function onMembershipStatusChange() {
-  const status = document.getElementById('mMembershipStatus').value;
+  const statusEl = document.getElementById('mMembershipStatus');
+  if (!statusEl) return;
+  const status = statusEl.value;
   if (editingMemberId) {
     if (status === 'Honorary') {
       loadHonoraryProgress(editingMemberId);
     } else if (status === 'Regular') {
       renderMembershipStatusInfo({ membershipStatus: 'Regular' });
     } else {
-      document.getElementById('mMembershipStatusInfo').innerHTML = '';
+      setInnerHTML('mMembershipStatusInfo', '');
     }
   } else {
     if (status === 'Honorary') {
@@ -348,13 +361,13 @@ function onMembershipStatusChange() {
         membershipStatus: 'Honorary',
         yearsCompleted: 0,
         yearsRequired: 10,
-        startDate: document.getElementById('mRegDate').value || fmtLocalDate(),
+        startDate: document.getElementById('mRegDate')?.value || fmtLocalDate(),
         remainingYears: 10
       });
     } else if (status === 'Regular') {
       renderMembershipStatusInfo({ membershipStatus: 'Regular' });
     } else {
-      document.getElementById('mMembershipStatusInfo').innerHTML = '';
+      setInnerHTML('mMembershipStatusInfo', '');
     }
   }
 }
@@ -398,23 +411,30 @@ function renderMembershipStatusInfo(data) {
 }
 
 function computeAge() {
-  const bd = document.getElementById('mBirthDate').value;
+  const bdEl = document.getElementById('mBirthDate');
+  const ageEl = document.getElementById('mAge');
+  if (!bdEl || !ageEl) return;
+  const bd = bdEl.value;
   if (bd) {
     const age = Math.floor((new Date() - new Date(bd)) / (365.25 * 24 * 60 * 60 * 1000));
-    document.getElementById('mAge').value = Math.max(0, age);
+    ageEl.value = Math.max(0, age);
   }
 }
 
 function computeFamAge() {
-  const bd = document.getElementById('mFamBirthDate').value;
+  const bdEl = document.getElementById('mFamBirthDate');
+  const ageEl = document.getElementById('mFamAge');
+  if (!bdEl || !ageEl) return;
+  const bd = bdEl.value;
   if (bd) {
     const age = Math.floor((new Date() - new Date(bd)) / (365.25 * 24 * 60 * 60 * 1000));
-    document.getElementById('mFamAge').value = Math.max(0, age);
+    ageEl.value = Math.max(0, age);
   }
 }
 
 function getMemberFormData() {
   const districtEl = document.getElementById('mDistrict');
+  if (!districtEl) return null;
   const districtId = districtEl.value ? parseInt(districtEl.value) : null;
   const districtName = districtId
     ? districtEl.options[districtEl.selectedIndex].text
@@ -635,6 +655,9 @@ function initAddressComboboxes(isEditing) {
   const brgyDropdown = document.getElementById('barangayDropdown');
   const streetInput = document.getElementById('mStreet');
   const completeAddrArea = document.getElementById('mCompleteAddress');
+  if (!regionSearch || !regionHidden || !regionDropdown || !provSearch || !provHidden
+      || !provDropdown || !munSearch || !munHidden || !munDropdown
+      || !brgySearch || !brgyHidden || !brgyDropdown || !streetInput || !completeAddrArea) return;
 
   let municipalities = [];
   let barangays = [];
@@ -1250,9 +1273,13 @@ function clearMemberForm() {
 }
 
 function updateOverallPayment() {
-  const mf = parseFloat(document.getElementById('mMembershipFee').value) || 0;
-  const msc = parseFloat(document.getElementById('mMsc').value) || 0;
-  document.getElementById('mOverallPayment').value = (mf + msc).toFixed(2);
+  const mfEl = document.getElementById('mMembershipFee');
+  const mscEl = document.getElementById('mMsc');
+  const totalEl = document.getElementById('mOverallPayment');
+  if (!mfEl || !mscEl || !totalEl) return;
+  const mf = parseFloat(mfEl.value) || 0;
+  const msc = parseFloat(mscEl.value) || 0;
+  totalEl.value = (mf + msc).toFixed(2);
 }
 
 async function saveMember() {
@@ -1262,6 +1289,7 @@ async function saveMember() {
     return;
   }
   const data = getMemberFormData();
+  if (!data) { showToast('The registration form is no longer open', 'error'); return; }
   if (!data.FullName || !data.BirthDate) {
     showToast('Full Name and Birth Date are required', 'error');
     return;

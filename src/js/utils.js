@@ -7,6 +7,7 @@ const ORG_SEC_REG_NO = '2025110227750-03';
 // ===== TOAST NOTIFICATIONS =====
 function showToast(message, type = 'success', duration = 4000) {
   const container = document.getElementById('toastContainer');
+  if (!container) return;
   const toast = document.createElement('div');
   toast.className = `toast toast-${type}`;
   const icons = { success: '&#10003;', error: '&#10007;', warning: '&#9888;', info: '&#8505;' };
@@ -19,12 +20,30 @@ function showToast(message, type = 'success', duration = 4000) {
   }, duration);
 }
 
+// ===== SAFE DOM WRITERS =====
+// An async renderer may resume after the user has navigated away, at which
+// point the target element no longer exists. Writing to it directly throws
+// "Cannot set properties of null (setting 'innerHTML')" as an unhandled
+// promise rejection. These helpers no-op when the element is gone.
+function setInnerHTML(id, html) {
+  const el = document.getElementById(id);
+  if (el) el.innerHTML = html;
+}
+
+function setText(id, text) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
 // ===== MODAL =====
 function showModal(title, bodyHtml, footerHtml) {
-  document.getElementById('modalTitle').textContent = title;
-  document.getElementById('modalBody').innerHTML = bodyHtml;
-  document.getElementById('modalFooter').innerHTML = footerHtml;
-  document.getElementById('modalOverlay').classList.add('show');
+  const titleEl = document.getElementById('modalTitle');
+  const bodyEl = document.getElementById('modalBody');
+  const footerEl = document.getElementById('modalFooter');
+  if (titleEl) titleEl.textContent = title;
+  if (bodyEl) bodyEl.innerHTML = bodyHtml;
+  if (footerEl) footerEl.innerHTML = footerHtml;
+  document.getElementById('modalOverlay')?.classList.add('show');
 }
 
 function closeModal() {

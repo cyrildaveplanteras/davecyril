@@ -275,13 +275,13 @@ async function loadCoordinatorSummary(coordinatorId) {
     if (!result.success) return;
     const d = result.data;
     const fmt = v => '₱' + parseFloat(v || 0).toLocaleString('en-US', {minimumFractionDigits:2,maximumFractionDigits:2});
-    document.getElementById('statMembersManaged').textContent = d.totalMembersManaged || '0';
-    document.getElementById('statRemittances').textContent = d.totalRemittancesProcessed || '0';
-    document.getElementById('statMSCCollected').textContent = fmt(d.totalMSCCollected);
-    document.getElementById('statCommissionEarned').textContent = fmt(d.totalCommissionEarned);
-    document.getElementById('statCurrentMonth').textContent = fmt(d.currentMonthCommission);
-    document.getElementById('statYTD').textContent = fmt(d.yearToDateCommission);
-    document.getElementById('statLifetime').textContent = fmt(d.lifetimeCommission);
+    setText('statMembersManaged', d.totalMembersManaged || '0');
+    setText('statRemittances', d.totalRemittancesProcessed || '0');
+    setText('statMSCCollected', fmt(d.totalMSCCollected));
+    setText('statCommissionEarned', fmt(d.totalCommissionEarned));
+    setText('statCurrentMonth', fmt(d.currentMonthCommission));
+    setText('statYTD', fmt(d.yearToDateCommission));
+    setText('statLifetime', fmt(d.lifetimeCommission));
   } catch (err) {
     console.error('loadCoordinatorSummary error:', err);
   }
@@ -307,6 +307,7 @@ async function loadCoordinatorSOA(coordinatorId) {
       dateFrom: _soaState.dateFrom || null,
       dateTo: _soaState.dateTo || null
     });
+    if (!document.body.contains(tbody)) return; // navigated away mid-request
     if (!result.success) {
       tbody.innerHTML = `<tr><td colspan="10" class="text-center" style="padding:40px;color:var(--danger)">Error loading statement</td></tr>`;
       return;
@@ -345,6 +346,7 @@ async function loadCoordinatorSOA(coordinatorId) {
         </div>`;
     }
   } catch (err) {
+    if (!document.body.contains(tbody)) return;
     tbody.innerHTML = `<tr><td colspan="10" class="text-center" style="padding:40px;color:var(--danger)">Error: ${escapeHtml(err.message || 'Failed to load statement')}</td></tr>`;
   }
 }
@@ -362,10 +364,10 @@ async function loadCoordinatorTotals(coordinatorId) {
     if (!result.success) return;
     const d = result.data;
     const fmt = v => '₱' + parseFloat(v || 0).toLocaleString('en-US', {minimumFractionDigits:2,maximumFractionDigits:2});
-    document.getElementById('soaTotalMSC').textContent = fmt(d.totalMSCProcessed);
-    document.getElementById('soaTotalCommission').textContent = fmt(d.totalCommissionEarned);
-    document.getElementById('soaAvgCommission').textContent = fmt(d.avgCommissionPerRemittance);
-    document.getElementById('soaTotalTransactions').textContent = d.totalTransactions || '0';
+    setText('soaTotalMSC', fmt(d.totalMSCProcessed));
+    setText('soaTotalCommission', fmt(d.totalCommissionEarned));
+    setText('soaAvgCommission', fmt(d.avgCommissionPerRemittance));
+    setText('soaTotalTransactions', d.totalTransactions || '0');
   } catch (err) {
     console.error('loadCoordinatorTotals error:', err);
   }

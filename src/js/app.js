@@ -242,14 +242,14 @@ async function checkSystemLockStatus() {
       banner.style.display = 'flex';
 
       const s = result.schedule || result.data;
-      document.getElementById('lockBannerTitle').textContent = 'System Lock Active';
-      document.getElementById('lockBannerStart').textContent = new Date(s.LockStart).toLocaleString('en-PH', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-      document.getElementById('lockBannerEnd').textContent = new Date(s.LockEnd).toLocaleString('en-PH', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-      document.getElementById('lockBannerBy').textContent = s.LockedBy || 'Administrator';
+      setText('lockBannerTitle', 'System Lock Active');
+      setText('lockBannerStart', new Date(s.LockStart).toLocaleString('en-PH', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' }));
+      setText('lockBannerEnd', new Date(s.LockEnd).toLocaleString('en-PH', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' }));
+      setText('lockBannerBy', s.LockedBy || 'Administrator');
 
       if (s.Reason) {
         document.getElementById('lockBannerReason').style.display = 'inline';
-        document.getElementById('lockBannerReasonText').textContent = s.Reason;
+        setText('lockBannerReasonText', s.Reason);
       } else {
         document.getElementById('lockBannerReason').style.display = 'none';
       }
@@ -266,13 +266,13 @@ async function checkSystemLockStatus() {
       setSystemLocked(false, result.schedule);
       banner.style.display = 'flex';
       banner.style.background = '#16A34A';
-      document.getElementById('lockBannerTitle').textContent = 'System Lock Scheduled';
-      document.getElementById('lockBannerStart').textContent = new Date(result.schedule.LockStart).toLocaleString('en-PH', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-      document.getElementById('lockBannerEnd').textContent = new Date(result.schedule.LockEnd).toLocaleString('en-PH', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-      document.getElementById('lockBannerBy').textContent = result.schedule.LockedBy || 'Administrator';
+      setText('lockBannerTitle', 'System Lock Scheduled');
+      setText('lockBannerStart', new Date(result.schedule.LockStart).toLocaleString('en-PH', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' }));
+      setText('lockBannerEnd', new Date(result.schedule.LockEnd).toLocaleString('en-PH', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' }));
+      setText('lockBannerBy', result.schedule.LockedBy || 'Administrator');
       if (result.schedule.Reason) {
         document.getElementById('lockBannerReason').style.display = 'inline';
-        document.getElementById('lockBannerReasonText').textContent = result.schedule.Reason;
+        setText('lockBannerReasonText', result.schedule.Reason);
       } else {
         document.getElementById('lockBannerReason').style.display = 'none';
       }
@@ -338,10 +338,12 @@ function navigateTo(page, param) {
     if (topBar) topBar.style.display = 'none';
   } else {
     if (topBar) { topBar.style.display = 'flex'; }
-    document.getElementById('pageTitle').textContent = config.title;
-    document.getElementById('pageSubtitle').textContent = config.subtitle;
+    setText('pageTitle', config.title);
+    setText('pageSubtitle', config.subtitle);
   }
-  document.getElementById('contentArea').innerHTML = '<div class="loading-overlay" style="position:relative;background:transparent"><div class="spinner"></div></div>';
+  const contentArea = document.getElementById('contentArea');
+  if (!contentArea) return;
+  contentArea.innerHTML = '<div class="loading-overlay" style="position:relative;background:transparent"><div class="spinner"></div></div>';
 
   switch (page) {
     case 'dashboard': renderDashboard(); break;

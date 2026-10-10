@@ -214,8 +214,9 @@ async function renderMemberList() {
 
 async function loadMemberList() {
   const tbody = document.getElementById('mlBody');
+  if (!tbody) return;
   const _canManage = ['Admin', 'Branch Manager'].includes(getCurrentUser()?.role);
-        tbody.innerHTML = '<tr><td colspan="18" class="text-center" style="padding:60px 20px;color:var(--text-light)"><div class="ml-loading-spinner"></div><div style="margin-top:12px;font-size:14px">Loading members...</div></td></tr>';
+  tbody.innerHTML = '<tr><td colspan="18" class="text-center" style="padding:60px 20px;color:var(--text-light)"><div class="ml-loading-spinner"></div><div style="margin-top:12px;font-size:14px">Loading members...</div></td></tr>';
 
   // Track the latest request so a stale (older) response can never overwrite a
   // newer search/filter result (race-condition guard).
@@ -232,11 +233,13 @@ async function loadMemberList() {
     });
   } catch (err) {
     if (thisRequest !== memberListRequestId) return; // superseded by a newer request
+    if (!document.body.contains(tbody)) return; // navigated away mid-request
     tbody.innerHTML = `<tr><td colspan="18" class="text-center" style="padding:60px 20px;color:var(--danger)"><div style="font-size:40px;margin-bottom:12px;opacity:0.5">&#9888;</div><div style="font-size:15px;font-weight:600;margin-bottom:4px">Error Loading Members</div><div style="font-size:13px;color:var(--text-secondary)">${escapeHtml(err.message || 'Failed to load members')}</div></td></tr>`;
     return;
   }
 
   if (thisRequest !== memberListRequestId) return; // superseded by a newer request
+  if (!document.body.contains(tbody)) return; // navigated away mid-request
 
   if (!result.success) {
     tbody.innerHTML = `<tr><td colspan="18" class="text-center" style="padding:60px 20px;color:var(--danger)"><div style="font-size:40px;margin-bottom:12px;opacity:0.5">&#9888;</div><div style="font-size:15px;font-weight:600;margin-bottom:4px">Error Loading Members</div><div style="font-size:13px;color:var(--text-secondary)">${escapeHtml(result.error)}</div></td></tr>`;
@@ -308,6 +311,7 @@ async function loadMemberList() {
 
 function renderMemberPagination(total, page, totalPages) {
   const el = document.getElementById('mlPagination');
+  if (!el) return;
   let pages = [];
   for (let i = Math.max(1, page - 2); i <= Math.min(totalPages, page + 2); i++) {
     pages.push(i);

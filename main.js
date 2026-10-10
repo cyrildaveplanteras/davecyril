@@ -30,6 +30,39 @@ function fmtLocalMonth(d) {
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
 }
 
+// ===== MAIN-PROCESS FILE LOG =====
+// Renderer errors already go to renderer-errors.log via IPC, but main-process
+// console output is invisible in packaged builds. Every startup milestone and
+// every window/navigation/renderer failure below is mirrored to
+// %APPDATA%\GoldenHope\main-startup.log so a windowless/white-screen failure
+// on another machine is diagnosable from the log alone.
+function mainLog(msg) {
+  const line = `[${new Date().toISOString()}] ${msg}`;
+  try { console.error(line); } catch (_) {}
+  try {
+    const fs = require('fs');
+    const p = path.join(app.getPath('userData'), 'main-startup.log');
+    fs.appendFileSync(p, line + '\n');
+  } catch (_) { /* userData unavailable (not ready) or unwritable; console only */ }
+}
+
+function mainLogErrorForDialog(msg) {
+  mainLog(msg);
+  try {
+    const { dialog } = require('electron');
+    const wins = (typeof BrowserWindow !== 'undefined') ? BrowserWindow.getAllWindows() : [];
+    const visible = wins.find(w => { try { return w.isVisible(); } catch (_) { return false; } });
+    if (visible) {
+      dialog.showMessageBox(visible, {
+        type: 'error',
+        title: 'GoldenHope startup problem',
+        message: 'GoldenHope hit a problem during startup.',
+        detail: msg + '\n\nDetails were saved to main-startup.log in the GoldenHope app data folder.'
+      }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
 autoUpdater.autoDownload = false;
 autoUpdater.autoInstallOnAppQuit = true;
 autoUpdater.allowPrerelease = false;
@@ -249,6 +282,39 @@ function maskSqlError(error) {
 
 let mainWindow;
 
+// Startup splash: shown immediately while PostgreSQL auto-start and migrations
+// run, so the app never sits windowless wondering whether it launched.
+let splashWindow = null;
+function showSplash() {
+  try {
+    if (splashWindow && !splashWindow.isDestroyed()) return;
+    splashWindow = new BrowserWindow({
+      width: 380,
+      height: 170,
+      resizable: false,
+      minimizable: false,
+      maximizable: false,
+      frame: true,
+      center: true,
+      backgroundColor: '#0F172A',
+      title: 'GoldenHope',
+      icon: path.join(__dirname, 'assets', 'logo.png'),
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
+    });
+    splashWindow.setMenu(null);
+    splashWindow.loadURL('data:text/html,<html><body style="margin:0;background:%230F172A;color:%23fff;font-family:Segoe UI,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh"><div style="font-size:20px;font-weight:800;letter-spacing:2px">GOLDENHOPE</div><div style="margin-top:10px;font-size:13px;color:%2394A3B8">Starting, please wait&hellip;</div></body></html>');
+    splashWindow.on('closed', () => { splashWindow = null; });
+  } catch (e) {
+    mainLog('[SPLASH] show failed: ' + (e && e.message ? e.message : String(e)));
+  }
+}
+function closeSplash() {
+  try {
+    if (splashWindow && !splashWindow.isDestroyed()) splashWindow.close();
+  } catch (_) {}
+  splashWindow = null;
+}
+
 autoUpdater.on('checking-for-update', () => {
   updaterState = { ...updaterState, status: 'checking', error: null };
   mainWindow?.webContents.send('update:checking');
@@ -317,14 +383,26 @@ function createWindow() {
   });
 
   mainWindow.loadFile(path.join(__dirname, 'src', 'pages', 'login.html')).catch(err => {
-    console.error('Failed to load login page:', err.message);
+    mainLog('[NAV] Failed to load login page: ' + (err && err.message ? err.message : String(err)));
   });
 
   mainWindow.webContents.on('will-navigate', (e, url) => {
     // Allow navigation between the app's own pages (login <-> main), block everything else
     const allowed = url.startsWith('file://') &&
       (url.includes('/src/pages/login.html') || url.includes('/src/pages/main.html'));
+    mainLog('[NAV] will-navigate url=' + url + ' allowed=' + allowed);
     if (!allowed) e.preventDefault();
+  });
+  // TEMP-DIAG (remove before final release): log every committed navigation so a
+  // white screen can be attributed to "never navigated" vs "navigated but blank".
+  mainWindow.webContents.on('did-navigate', (e, url) => {
+    mainLog('[NAV] did-navigate url=' + url);
+  });
+  mainWindow.webContents.on('did-fail-load', (e, code, desc, url, isMainFrame) => {
+    mainLog('[NAV] did-fail-load code=' + code + ' desc=' + desc + ' url=' + url + ' mainFrame=' + isMainFrame);
+    if (isMainFrame) {
+      mainLogErrorForDialog('A page failed to load (' + desc + '). URL: ' + url);
+    }
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     // Allow the app's own blank print/preview windows (window.open('', '_blank')),
@@ -347,15 +425,24 @@ function createWindow() {
   });
 
   mainWindow.webContents.once('did-finish-load', () => {
+    closeSplash();
     setTimeout(safeCheckForUpdates, 5000);
     setInterval(safeCheckForUpdates, UPDATER_CHECK_INTERVAL_MS);
   });
 
   mainWindow.webContents.on('render-process-gone', (event, details) => {
-    console.error('[DIAG] render-process-gone reason=' + details.reason + ' exitCode=' + details.exitCode);
+    mainLog('[DIAG] render-process-gone reason=' + details.reason + ' exitCode=' + details.exitCode);
+    mainLogErrorForDialog('The app window stopped unexpectedly (reason: ' + details.reason + ').');
   });
   mainWindow.webContents.on('unresponsive', () => {
-    console.error('[DIAG] renderer unresponsive');
+    mainLog('[DIAG] renderer unresponsive');
+  });
+  // TEMP-DIAG (remove before final release): Ctrl+Shift+I opens DevTools in the
+  // packaged app so a white screen can be inspected on the affected machine.
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.control && input.shift && (input.key || '').toLowerCase() === 'i') {
+      try { mainWindow.webContents.openDevTools({ mode: 'detach' }); } catch (_) {}
+    }
   });
   const mainWinId = mainWindow.webContents.id;
   mainWindow.on('closed', () => {
@@ -379,7 +466,9 @@ async function continueStartup() {
   // Ensure the database exists before creating pool
   try {
     await db.ensureDatabase();
+    mainLog('[BOOT] ensureDatabase done');
   } catch (dbErr) {
+    mainLog('[BOOT] ensureDatabase failed: ' + (dbErr && dbErr.message ? dbErr.message : String(dbErr)));
     console.error('Failed to ensure database exists:', dbErr.message);
   }
 
@@ -412,8 +501,10 @@ async function continueStartup() {
   try {
     const pool = db.getPool();
     await runMigrations(pool);
+    mainLog('[BOOT] migrations done; creating window');
     console.log('PostgreSQL schema and migrations applied.');
   } catch (migrationErr) {
+    mainLog('[BOOT] migrations failed: ' + (migrationErr && migrationErr.message ? migrationErr.message : String(migrationErr)) + '; creating window anyway');
     console.error('Migration block failed:', migrationErr.message);
     await releaseLock();
     createWindow();
@@ -422,6 +513,7 @@ async function continueStartup() {
 
   await releaseLock();
 
+  mainLog('[BOOT] creating window');
   createWindow();
 
   // Cross-device sync poller
@@ -444,13 +536,17 @@ async function continueStartup() {
 
 app.whenReady().then(async () => {
   if (!gotTheLock) return;
+  mainLog('[BOOT] app ready, showing splash');
+  showSplash();
 
   // Auto-start PostgreSQL if not already running. This only needs the port and
   // the PostgreSQL directories, never the password, so it runs before the
   // first-run configuration gate below.
   try {
     await ensurePostgresRunning();
+    mainLog('[BOOT] postgres check done');
   } catch (pgErr) {
+    mainLog('[BOOT] postgres check failed: ' + (pgErr && pgErr.message ? pgErr.message : String(pgErr)));
     console.error('Failed to auto-start PostgreSQL:', pgErr.message);
   }
 
@@ -459,12 +555,14 @@ app.whenReady().then(async () => {
   // before anything touches the database. Existing installations already have
   // a password in %LOCALAPPDATA%\GoldenHope\db-config.json and never see it.
   if (!hasUsableDbConfig()) {
+    mainLog('[BOOT] no usable db config; opening first-run setup');
     console.log('[SETUP] No usable database configuration found; starting first-run setup.');
     registerDbSetupIPCHandlers();
     createDbSetupWindow();
     return;
   }
 
+  mainLog('[BOOT] db config ok; continuing startup');
   await continueStartup();
 });
 
@@ -493,11 +591,24 @@ process.on('exit', (code) => {
   console.error('[DIAG] process exit code=' + code);
 });
 process.on('uncaughtException', (err) => {
-  console.error('[DIAG] uncaughtException: ' + (err && err.stack ? err.stack : err));
+  const msg = 'uncaughtException: ' + (err && err.stack ? err.stack : err);
+  try { mainLog('[DIAG] ' + msg); } catch (_) {}
+  console.error('[DIAG] ' + msg);
+  try {
+    const { dialog } = require('electron');
+    dialog.showMessageBoxSync({
+      type: 'error',
+      title: 'GoldenHope startup problem',
+      message: 'GoldenHope encountered an unexpected error and has to close.',
+      detail: String((err && err.message) || err) + '\n\nDetails were saved to main-startup.log in the GoldenHope app data folder.'
+    });
+  } catch (_) {}
   process.exit(1);
 });
 process.on('unhandledRejection', (reason) => {
-  console.error('[DIAG] unhandledRejection: ' + (reason && reason.stack ? reason.stack : reason));
+  const msg = 'unhandledRejection: ' + (reason && reason.stack ? reason.stack : reason);
+  try { mainLog('[DIAG] ' + msg); } catch (_) {}
+  console.error('[DIAG] ' + msg);
 });
 
 // ===== FIRST-RUN DATABASE SETUP =====
@@ -721,11 +832,23 @@ function createDbSetupWindow() {
     // Same allowlist approach as the main window: this page may only ever be
     // itself. Anything else (remote origin, another local page) is refused.
     const allowed = url.startsWith('file://') && url.includes('/src/pages/db-setup.html');
+    mainLog('[NAV] setup will-navigate url=' + url + ' allowed=' + allowed);
     if (!allowed) e.preventDefault();
   });
   dbSetupWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  dbSetupWindow.webContents.once('did-finish-load', () => { closeSplash(); });
+  dbSetupWindow.webContents.on('did-fail-load', (e, code, desc, url, isMainFrame) => {
+    mainLog('[NAV] setup did-fail-load code=' + code + ' desc=' + desc + ' url=' + url + ' mainFrame=' + isMainFrame);
+    if (isMainFrame) {
+      mainLogErrorForDialog('The database setup page failed to load (' + desc + '). URL: ' + url);
+    }
+  });
+  dbSetupWindow.webContents.on('render-process-gone', (event, details) => {
+    mainLog('[DIAG] setup render-process-gone reason=' + details.reason + ' exitCode=' + details.exitCode);
+    mainLogErrorForDialog('The setup window stopped unexpectedly (reason: ' + details.reason + ').');
+  });
   dbSetupWindow.loadFile(path.join(__dirname, 'src', 'pages', 'db-setup.html')).catch((err) => {
-    console.error('Failed to load the database setup page:', err.message);
+    mainLog('[NAV] Failed to load the database setup page: ' + (err && err.message ? err.message : String(err)));
   });
   dbSetupWindow.on('closed', () => { dbSetupWindow = null; });
 }

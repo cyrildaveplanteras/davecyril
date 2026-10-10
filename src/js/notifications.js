@@ -63,6 +63,7 @@ async function loadNotificationsPage() {
 
   const filter = notificationPageFilter || 'all';
   const result = await window.api.getNotifications(filter).catch(() => ({ data: [] }));
+  if (!document.body.contains(list)) return; // navigated away mid-request
   if (!result.success || !result.data || result.data.length === 0) {
     list.innerHTML = '<div class="notif-empty">No notifications</div>';
     return;

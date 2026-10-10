@@ -420,8 +420,8 @@ function resetMMLFilters() {
   document.getElementById('mmlYear').value = mmlFilters.year;
   document.getElementById('mmlDistrict').value = '';
   document.getElementById('mmlProvince').value = '';
-  document.getElementById('mmlMunicipality').innerHTML = '<option value="">All Municipalities</option>';
-  document.getElementById('mmlBarangay').innerHTML = '<option value="">All Barangays</option>';
+  setInnerHTML('mmlMunicipality', '<option value="">All Municipalities</option>');
+  setInnerHTML('mmlBarangay', '<option value="">All Barangays</option>');
   document.getElementById('mmlCoordinator').value = '';
   document.getElementById('mmlMembershipStatus').value = '';
 }
@@ -529,7 +529,7 @@ async function showMonthlyRemittanceFilterPanel() {
   document.getElementById('mmlFilterPanel')?.classList.add('hidden');
   document.getElementById('rfrFilterPanel')?.classList.add('hidden');
   document.getElementById('dfmFilterPanel')?.classList.add('hidden');
-  document.getElementById('reportResultContainer').innerHTML = '';
+  setInnerHTML('reportResultContainer', '');
   const panel = document.getElementById('remittanceSlipFilterPanel');
   if (panel) {
     panel.classList.remove('hidden');
@@ -571,6 +571,7 @@ async function generateRemittanceSlipReport() {
     document.getElementById('reportParams')?.classList.add('hidden');
     const slipData = { ...data, details, logoDataUrl: logoHtml };
     const container = document.getElementById('reportResultContainer');
+    if (!container) { hideLoading(); return; }
     container.innerHTML = buildRemittanceSlipFragment(slipData, month);
     container.dataset.slipHtml = buildRemittanceSlipHTML(slipData);
     window._slipData = slipData;
@@ -1029,7 +1030,7 @@ async function showMMLFilterPanel() {
   panel.classList.remove('hidden');
   panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
   document.getElementById('reportParams')?.classList.add('hidden');
-  document.getElementById('reportResultContainer').innerHTML = '';
+  setInnerHTML('reportResultContainer', '');
   currentReportType = 'member-master-list';
 
   await loadMMLFilterOptions();
@@ -1059,8 +1060,8 @@ async function loadMMLFilterOptions() {
         regResult.data.map(r => `<option value="${r.id}">${escapeHtml(r.name)}</option>`).join('');
       regEl.addEventListener('change', async function() {
         provEl.innerHTML = '<option value="">All Provinces</option>';
-        document.getElementById('mmlMunicipality').innerHTML = '<option value="">All Municipalities</option>';
-        document.getElementById('mmlBarangay').innerHTML = '<option value="">All Barangays</option>';
+        setInnerHTML('mmlMunicipality', '<option value="">All Municipalities</option>');
+        setInnerHTML('mmlBarangay', '<option value="">All Barangays</option>');
         if (this.value) {
           const filtered = await window.api.getProvinces(this.value);
           if (filtered?.success && filtered.data) {
@@ -1178,7 +1179,7 @@ async function showRFRFilterPanel() {
   panel.classList.remove('hidden');
   panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
   document.getElementById('reportParams')?.classList.add('hidden');
-  document.getElementById('reportResultContainer').innerHTML = '';
+  setInnerHTML('reportResultContainer', '');
   currentReportType = 'ready-for-renewal';
 
   await loadRFRFilterOptions();
@@ -1208,8 +1209,8 @@ async function loadRFRFilterOptions() {
         regResult.data.map(r => `<option value="${r.id}">${escapeHtml(r.name)}</option>`).join('');
       regEl.addEventListener('change', async function() {
         provEl.innerHTML = '<option value="">All Provinces</option>';
-        document.getElementById('rfrMunicipality').innerHTML = '<option value="">All Municipalities</option>';
-        document.getElementById('rfrBarangay').innerHTML = '<option value="">All Barangays</option>';
+        setInnerHTML('rfrMunicipality', '<option value="">All Municipalities</option>');
+        setInnerHTML('rfrBarangay', '<option value="">All Barangays</option>');
         if (this.value) {
           const filtered = await window.api.getProvinces(this.value);
           if (filtered?.success && filtered.data) {
@@ -1272,8 +1273,8 @@ function resetRFRFilters() {
   rfrFilters = { district: '', barangay: '', coordinator_id: '', membership_status: '', search: '' };
   document.getElementById('rfrDistrict').value = '';
   document.getElementById('rfrProvince').value = '';
-  document.getElementById('rfrMunicipality').innerHTML = '<option value="">All Municipalities</option>';
-  document.getElementById('rfrBarangay').innerHTML = '<option value="">All Barangays</option>';
+  setInnerHTML('rfrMunicipality', '<option value="">All Municipalities</option>');
+  setInnerHTML('rfrBarangay', '<option value="">All Barangays</option>');
   document.getElementById('rfrCoordinator').value = '';
   document.getElementById('rfrMembershipStatus').value = '';
   document.getElementById('rfrSearch').value = '';
@@ -1449,7 +1450,7 @@ async function showDFMFilterPanel() {
   panel.classList.remove('hidden');
   panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
   document.getElementById('reportParams')?.classList.add('hidden');
-  document.getElementById('reportResultContainer').innerHTML = '';
+  setInnerHTML('reportResultContainer', '');
   currentReportType = 'due-for-msc';
 
   await loadDFMFilterOptions();
@@ -1479,8 +1480,8 @@ async function loadDFMFilterOptions() {
         regResult.data.map(r => `<option value="${r.id}">${escapeHtml(r.name)}</option>`).join('');
       regEl.addEventListener('change', async function() {
         provEl.innerHTML = '<option value="">All Provinces</option>';
-        document.getElementById('dfmMunicipality').innerHTML = '<option value="">All Municipalities</option>';
-        document.getElementById('dfmBarangay').innerHTML = '<option value="">All Barangays</option>';
+        setInnerHTML('dfmMunicipality', '<option value="">All Municipalities</option>');
+        setInnerHTML('dfmBarangay', '<option value="">All Barangays</option>');
         if (this.value) {
           const filtered = await window.api.getProvinces(this.value);
           if (filtered?.success && filtered.data) {
@@ -1692,8 +1693,8 @@ function resetDFMFilters() {
   dfmFilters = { district: '', barangay: '', coordinator_id: '', membership_status: '', search: '', balance_min: '', balance_max: '' };
   document.getElementById('dfmDistrict').value = '';
   document.getElementById('dfmProvince').value = '';
-  document.getElementById('dfmMunicipality').innerHTML = '<option value="">All Municipalities</option>';
-  document.getElementById('dfmBarangay').innerHTML = '<option value="">All Barangays</option>';
+  setInnerHTML('dfmMunicipality', '<option value="">All Municipalities</option>');
+  setInnerHTML('dfmBarangay', '<option value="">All Barangays</option>');
   document.getElementById('dfmCoordinator').value = '';
   document.getElementById('dfmMembershipStatus').value = '';
   document.getElementById('dfmSearch').value = '';
@@ -1869,8 +1870,11 @@ function closeReportResult() {
 }
 
 function printReport() {
-  const title = document.getElementById('reportTitle').textContent;
-  const content = document.getElementById('reportContent').innerHTML;
+  const titleEl = document.getElementById('reportTitle');
+  const contentEl = document.getElementById('reportContent');
+  if (!titleEl || !contentEl) return;
+  const title = titleEl.textContent;
+  const content = contentEl.innerHTML;
   const printWin = window.open('', '_blank');
   if (!printWin) {
     showToast('Popup blocked. Please allow popups for this window and try again.', 'error');

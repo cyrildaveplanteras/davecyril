@@ -163,7 +163,8 @@ remittanceRowCounter = 0;
         </div>
       </div>`;
 
-    document.getElementById('rDate').value = fmtLocalDate();
+    const rDateEl = document.getElementById('rDate');
+    if (rDateEl) rDateEl.value = fmtLocalDate();
     const rhSearch = document.getElementById('rhSearch');
     if (rhSearch) {
       rhSearch.addEventListener('keydown', function(e) {

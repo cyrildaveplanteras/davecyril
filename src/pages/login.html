@@ -44,8 +44,17 @@
       window.addEventListener('unhandledrejection', function (e) {
         var r = (e && e.reason) || {};
         var msg = (r && r.message) ? r.message : String(r && r.stack || r) || 'Unhandled promise rejection';
-        log('[rejection] ' + (r && r.stack || msg));
-        showBanner('Promise error: ' + msg);
+        var stack = (r && r.stack) || '';
+        log('[rejection] ' + (stack || msg));
+        var first = '';
+        try {
+          var lines = String(stack).split('\n');
+          for (var i = 1; i < lines.length && i < 4; i++) {
+            var s = (lines[i] || '').trim().replace(/^.*[\\\/]/, '');
+            if (s) { first = ' @ ' + s; break; }
+          }
+        } catch (_) {}
+        showBanner('Promise error: ' + msg + first);
       });
     })();
   </script>

@@ -53,6 +53,7 @@ async function renderDashboard() {
 
 async function renderDashboardImpl() {
   const area = document.getElementById('contentArea');
+  if (!area) return;
 
   const user = getCurrentUser();
   const avatarLetter = user ? (user.fullName || user.username || 'U').charAt(0).toUpperCase() : 'U';
@@ -270,11 +271,14 @@ async function loadDashboardData() {
     }
     const d = result.data;
 
+    // The user may have navigated away while the request was in flight.
+    if (!document.getElementById('dashMembershipWidget')) return;
+
     // KPI values
-    document.getElementById('kpiTotal').textContent = d.totalMembers || 0;
-    document.getElementById('kpiActive').textContent = d.activeMembers || 0;
-    document.getElementById('kpiMSCTotal').textContent = formatCurrency(d.mscTotalFund || 0);
-    document.getElementById('kpiCompanyFund').textContent = formatCurrency(d.companyFund || 0);
+    setText('kpiTotal', d.totalMembers || 0);
+    setText('kpiActive', d.activeMembers || 0);
+    setText('kpiMSCTotal', formatCurrency(d.mscTotalFund || 0));
+    setText('kpiCompanyFund', formatCurrency(d.companyFund || 0));
 
     // Trends
     const totalTrend = getKpiTrend(d.totalMembers, d.totalMembersPrev);
@@ -507,13 +511,16 @@ async function loadRCSWidget() {
   const body = document.getElementById('rcsBody');
   if (!body) return;
 
-  const period = document.getElementById('rcsPeriod').value;
+  const periodEl = document.getElementById('rcsPeriod');
+  if (!periodEl) return;
+  const period = periodEl.value;
   let params = { period };
 
   if (period === 'custom') {
-    const from = document.getElementById('rcsDateFrom').value;
-    const to = document.getElementById('rcsDateTo').value;
+    const from = document.getElementById('rcsDateFrom')?.value;
+    const to = document.getElementById('rcsDateTo')?.value;
     if (!from || !to) {
+      if (!document.body.contains(body)) return;
       body.innerHTML = '<div class="rcs-empty"><p>Please select a date range</p></div>';
       return;
     }
@@ -525,6 +532,7 @@ async function loadRCSWidget() {
 
   try {
     const result = await window.api.getRemittanceDashboardSummary(params);
+    if (!document.body.contains(body)) return; // navigated away mid-request
     if (!result.success) {
       body.innerHTML = '<div class="rcs-error"><span class="rcs-error-icon">&#x26A0;</span><p class="rcs-error-text">Unable to load remittance data.</p><button class="rcs-error-btn" onclick="loadRCSWidget()">Retry</button></div>';
       return;
