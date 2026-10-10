@@ -15,6 +15,24 @@ const { ensurePostgresRunning, cleanupPostgres } = require('./src/js/auto-postgr
 const BusinessRules = require('./src/js/business-rules');
 const { runMigrations } = require('./src/js/pg-migrations');
 
+// Earliest possible breadcrumb: proves which build actually started (and that
+// Electron reached our code at all). Written before app.whenReady(), so even a
+// process that never becomes ready leaves a trace. Uses a best-effort direct
+// write because the mainLog() helper is defined further below.
+try {
+  const fs0 = require('fs');
+  const p0 = require('path');
+  let u0 = null;
+  try { u0 = app.getPath('userData'); } catch (_) {}
+  const line0 = `[${new Date().toISOString()}] [BOOT] process start version=${app.getVersion()} packaged=${app.isPackaged} argv=${JSON.stringify(process.argv.slice(1))}\n`;
+  if (u0) { try { fs0.appendFileSync(p0.join(u0, 'main-startup.log'), line0); } catch (_) {} }
+  try {
+    const d0 = p0.join(process.env.LOCALAPPDATA || '', 'GoldenHope');
+    try { fs0.mkdirSync(d0, { recursive: true }); } catch (_) {}
+    if (process.env.LOCALAPPDATA) { try { fs0.appendFileSync(p0.join(d0, 'main-startup.log'), line0); } catch (_) {} }
+  } catch (_) {}
+} catch (_) {}
+
 // Local-date formatting helpers (timezone-safe). Using toISOString() converts
 // to UTC; in the Philippine timezone (+08:00) local midnight becomes the
 // *previous* day in UTC so dates silently drift between midnight and 08:00 PHT.
@@ -91,10 +109,14 @@ if (!gotTheLock) {
   // Never fail silently: tell the user another GoldenHope window exists instead
   // of just quitting with a blank/double launch.
   try {
-    require('fs').appendFileSync(
-      path.join(app.getPath('userData'), 'renderer-errors.log'),
-      `[${new Date().toISOString()}] [second-instance] GoldenHope is already running; the new instance was closed. The existing window has been focused.\n`
-    );
+    const fs0b = require('fs');
+    const line0b = `[${new Date().toISOString()}] [second-instance] GoldenHope is already running; the new instance was closed. The existing window has been focused.\n`;
+    try { fs0b.appendFileSync(path.join(app.getPath('userData'), 'renderer-errors.log'), line0b); } catch (_) {}
+    try {
+      const d0b = path.join(process.env.LOCALAPPDATA || '', 'GoldenHope');
+      try { fs0b.mkdirSync(d0b, { recursive: true }); } catch (_) {}
+      if (process.env.LOCALAPPDATA) { try { fs0b.appendFileSync(path.join(d0b, 'renderer-errors.log'), line0b); } catch (_) {} }
+    } catch (_) {}
   } catch (_) {}
   app.on('second-instance', () => {
     if (mainWindow) {
@@ -104,11 +126,13 @@ if (!gotTheLock) {
   });
   app.whenReady().then(() => {
     const { dialog } = require('electron');
+    let ver0b = '';
+    try { ver0b = app.getVersion(); } catch (_) {}
     dialog.showMessageBox({
       type: 'info',
       title: 'GoldenHope already running',
       message: 'GoldenHope is already open.',
-      detail: 'Use the window that is already open. If it does not appear, close it from the taskbar and relaunch.'
+      detail: 'Use the window that is already open. If it does not appear, close it from the taskbar and relaunch.' + (ver0b ? ' (This launcher is v' + ver0b + '.)' : '')
     }).then(() => app.quit()).catch(() => app.quit());
   });
 } else {
@@ -313,7 +337,9 @@ function showSplash() {
       webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
     });
     splashWindow.setMenu(null);
-    splashWindow.loadURL('data:text/html,<html><body style="margin:0;background:%230F172A;color:%23fff;font-family:Segoe UI,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh"><div style="font-size:20px;font-weight:800;letter-spacing:2px">GOLDENHOPE</div><div style="margin-top:10px;font-size:13px;color:%2394A3B8">Starting, please wait&hellip;</div></body></html>');
+    let ver = '';
+    try { ver = app.getVersion(); } catch (_) {}
+    splashWindow.loadURL('data:text/html,<html><body style="margin:0;background:%230F172A;color:%23fff;font-family:Segoe UI,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh"><div style="font-size:20px;font-weight:800;letter-spacing:2px">GOLDENHOPE' + (ver ? ' v' + ver : '') + '</div><div style="margin-top:10px;font-size:13px;color:%2394A3B8">Starting, please wait&hellip;</div></body></html>');
     splashWindow.on('closed', () => { splashWindow = null; });
   } catch (e) {
     mainLog('[SPLASH] show failed: ' + (e && e.message ? e.message : String(e)));
@@ -547,7 +573,7 @@ async function continueStartup() {
 
 app.whenReady().then(async () => {
   if (!gotTheLock) return;
-  mainLog('[BOOT] app ready, showing splash');
+  mainLog('[BOOT] single-instance lock acquired; app ready, showing splash');
   showSplash();
 
   // Auto-start PostgreSQL if not already running. This only needs the port and
