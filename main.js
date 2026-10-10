@@ -34,7 +34,8 @@ function fmtLocalMonth(d) {
 // Renderer errors already go to renderer-errors.log via IPC, but main-process
 // console output is invisible in packaged builds. Every startup milestone and
 // every window/navigation/renderer failure below is mirrored to
-// %APPDATA%\GoldenHope\main-startup.log so a windowless/white-screen failure
+// %APPDATA%\goldenhope-app\main-startup.log (userData dir derived from the
+// package.json app name) so a windowless/white-screen failure
 // on another machine is diagnosable from the log alone.
 function mainLog(msg) {
   const line = `[${new Date().toISOString()}] ${msg}`;
@@ -57,7 +58,7 @@ function mainLogErrorForDialog(msg) {
         type: 'error',
         title: 'GoldenHope startup problem',
         message: 'GoldenHope hit a problem during startup.',
-        detail: msg + '\n\nDetails were saved to main-startup.log in the GoldenHope app data folder.'
+        detail: msg + '\n\nDetails were saved to main-startup.log in %APPDATA%\\goldenhope-app.'
       }).catch(() => {});
     }
   } catch (_) {}
@@ -600,7 +601,7 @@ process.on('uncaughtException', (err) => {
       type: 'error',
       title: 'GoldenHope startup problem',
       message: 'GoldenHope encountered an unexpected error and has to close.',
-      detail: String((err && err.message) || err) + '\n\nDetails were saved to main-startup.log in the GoldenHope app data folder.'
+      detail: String((err && err.message) || err) + '\n\nDetails were saved to main-startup.log in %APPDATA%\\goldenhope-app.'
     });
   } catch (_) {}
   process.exit(1);
@@ -5287,7 +5288,7 @@ ipcMain.handle('app:getVersion', () => {
 // ---- Renderer error capture -------------------------------------------------
 // Every uncaught renderer exception (page, script, promise) is appended here so
 // a "white screen / won't open" can be diagnosed from one log line instead of
-// guessing. Log file: %LOCALAPPDATA%\GoldenHope\renderer-errors.log
+// guessing. Log file: %APPDATA%\goldenhope-app\renderer-errors.log (userData dir)
 const rendererLog = (...parts) => {
   try {
     const fs = require('fs');

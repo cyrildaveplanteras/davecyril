@@ -32,7 +32,7 @@ function getRenewalStatus(days, mfPaymentCount) {
 }
 
 // Error-proof shell: if anything below throws, show the actual error instead of
-// a white screen (and log it to %LOCALAPPDATA%\GoldenHope\renderer-errors.log).
+// a white screen (and log it to %APPDATA%\goldenhope-app\renderer-errors.log).
 async function renderDashboard() {
   try {
     renderDashboardImpl();
@@ -45,7 +45,7 @@ async function renderDashboard() {
         '<div style="margin:40px auto;max-width:640px;text-align:center;font-family:inherit">' +
         '<h3 style="color:#DC2626;margin-bottom:12px">Dashboard could not be loaded</h3>' +
         '<pre style="background:#1e1e2e;color:#f8f8f2;padding:16px;border-radius:8px;font:12px/1.5 Consolas,monospace;text-align:left;overflow:auto;max-height:220px">' + message + '</pre>' +
-        '<p style="color:#555;font-size:13px">This error was also saved to renderer-errors.log in your GoldenHope app data folder.</p>' +
+        '<p style="color:#555;font-size:13px">This error was also saved to renderer-errors.log (%APPDATA%\\goldenhope-app).</p>' +
         '<button class="btn btn-primary" onclick="renderDashboard()">Retry</button></div>';
     }
   }
