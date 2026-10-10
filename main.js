@@ -45,6 +45,16 @@ function mainLog(msg) {
     const p = path.join(app.getPath('userData'), 'main-startup.log');
     fs.appendFileSync(p, line + '\n');
   } catch (_) { /* userData unavailable (not ready) or unwritable; console only */ }
+  // Mirror to the config folder users already know (%LOCALAPPDATA%\GoldenHope),
+  // so support never has to explain the Roaming userData path.
+  try {
+    const fs = require('fs');
+    const dir = path.join(process.env.LOCALAPPDATA || '', 'GoldenHope');
+    if (dir) {
+      try { fs.mkdirSync(dir, { recursive: true }); } catch (_) {}
+      fs.appendFileSync(path.join(dir, 'main-startup.log'), line + '\n');
+    }
+  } catch (_) {}
 }
 
 function mainLogErrorForDialog(msg) {
@@ -5294,6 +5304,16 @@ const rendererLog = (...parts) => {
     const fs = require('fs');
     const line = `[${new Date().toISOString()}] ${parts.join(' ')}\n`;
     fs.appendFileSync(path.join(app.getPath('userData'), 'renderer-errors.log'), line);
+  } catch (_) { /* logging must never crash the app */ }
+  // Mirror to the config folder users already know (%LOCALAPPDATA%\GoldenHope).
+  try {
+    const fs = require('fs');
+    const dir = path.join(process.env.LOCALAPPDATA || '', 'GoldenHope');
+    if (dir) {
+      try { fs.mkdirSync(dir, { recursive: true }); } catch (_) {}
+      const line = `[${new Date().toISOString()}] ${parts.join(' ')}\n`;
+      fs.appendFileSync(path.join(dir, 'renderer-errors.log'), line);
+    }
   } catch (_) { /* logging must never crash the app */ }
 };
 
