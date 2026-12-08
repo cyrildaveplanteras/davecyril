@@ -1545,7 +1545,8 @@ ipcMain.handle('members:options', async (event, { status } = {}) => {
     }
     const [rows] = await pool.execute(
       `SELECT m.Id, m.af_no, m.full_name, m.member_status, m.membership_status,
-              m.honorary_years_completed, sc.FullName as SalesCoordinator
+              m.honorary_years_completed, m.membership_fee, m.mf_locked, m.mf_locked_amount,
+              sc.FullName as SalesCoordinator
        FROM members m
        LEFT JOIN sales_coordinators sc ON m.sales_coordinator_id = sc.Id
        ${where} ORDER BY m.af_no`,
@@ -1595,6 +1596,10 @@ ipcMain.handle('members:save', async (event, { member }) => {
   try {
     const g = authGuard(event);
     if (!g.ok) return { success: false, error: g.error };
+    // Encoders may register new members (existing role capability) but may not modify existing records.
+    if (member && member.Id && !['Admin', 'Branch Manager'].includes(g.session.role)) {
+      return { success: false, error: 'You do not have permission to edit member records.' };
+    }
     const pool = db.getPool();
     const locked = await rejectIfLocked(pool);
     if (locked) return locked;
@@ -1618,7 +1623,7 @@ ipcMain.handle('members:save', async (event, { member }) => {
       if (member.Id) {
         // Check if membership_status changed to Honorary
         const [existing] = await conn.execute(
-          'SELECT af_no, registration_date, renewal_date, membership_status, honorary_start_date, honorary_years_completed, sales_coordinator_id FROM members WHERE Id = ?',
+          'SELECT af_no, registration_date, renewal_date, membership_status, honorary_start_date, honorary_years_completed, sales_coordinator_id, membership_fee, mf_locked, mf_locked_amount FROM members WHERE Id = ?',
           [member.Id]
         );
         const oldAfNo = existing.length > 0 ? existing[0].af_no : null;
@@ -1652,6 +1657,10 @@ ipcMain.handle('members:save', async (event, { member }) => {
             renewalDate = oldRenewalDate;
           }
         }
+        // Once the MF is locked after the 1st renewal, edits cannot change it.
+        const membershipFee = existing.length > 0 && existing[0].mf_locked
+          ? (Number(existing[0].mf_locked_amount) || 0)
+          : (member.MembershipFee || 0);
         await conn.execute(`UPDATE members SET af_no=?,registration_date=?,renewal_date=?,district=?,membership_status=?,membership_fee=?,msc=?,overall_payment=?,
           full_name=?,birth_date=?,age=?,gender=?,occupation=?,religion=?,address=?,civil_status=?,contact_no=?,
           family_rep_name=?,family_rep_birthdate=?,family_rep_age=?,family_rep_gender=?,family_rep_contact=?,
@@ -1659,7 +1668,7 @@ ipcMain.handle('members:save', async (event, { member }) => {
           province_id=?,municipality_id=?,barangay_id=?,house_no=?,street=?,complete_address=?,
           UpdatedAt=NOW()${extraUpdate}
           WHERE Id=?`, [
-          member.AFNo, regDate, renewalDate, member.District || '', member.MembershipStatus || 'Regular', member.MembershipFee || 0, member.Msc || 0, member.OverallPayment || 0,
+          member.AFNo, regDate, renewalDate, member.District || '', member.MembershipStatus || 'Regular', membershipFee, member.Msc || 0, member.OverallPayment || 0,
           member.FullName || '', member.BirthDate || null, member.Age || 0, member.Gender || '', member.Occupation || '', member.Religion || '', member.Address || '', member.CivilStatus || '', member.ContactNo || '',
           member.FamilyRepName || '', member.FamilyRepBirthDate || null, member.FamilyRepAge || 0, member.FamilyRepGender || '', member.FamilyRepContact || '',
           member.BarangayCoordinatorId || null, member.SalesCoordinatorId || null, member.BranchId || null, member.Notes || '',
@@ -1807,7 +1816,7 @@ ipcMain.handle('members:delete', async (event, { id }) => {
 
 ipcMain.handle('members:toggleStatus', async (event, { id, status }) => {
   try {
-    const g = authGuard(event);
+    const g = authGuard(event, ['Admin', 'Branch Manager']);
     if (!g.ok) return { success: false, error: g.error };
     const pool = db.getPool();
     const locked = await rejectIfLocked(pool);
@@ -1838,15 +1847,26 @@ ipcMain.handle('members:getHonoraryProgress', async (event, { id } = {}) => {
     );
     if (rows.length === 0) return { success: false, error: 'Member not found' };
     const m = rows[0];
+    let yearsCompleted = Number(m.honorary_years_completed);
+    if (!Number.isFinite(yearsCompleted)) yearsCompleted = 0;
+    // Validate against actual renewal transaction history (genuine renewals only).
+    try {
+      const [rcRows] = await db.getPool().execute('SELECT COUNT(*) AS cnt FROM member_renewals WHERE member_id = ?', [id]);
+      const renewalCount = Number(rcRows?.[0]?.cnt) || 0;
+      if (yearsCompleted < renewalCount) yearsCompleted = renewalCount;
+    } catch (_) { /* keep stored value if history lookup fails */ }
+    // Minimum valid progress is 1/10 for a registered Honorary record; never show 0/10.
+    if (m.membership_status === 'Honorary' && yearsCompleted < 1) yearsCompleted = 1;
+    yearsCompleted = Math.min(10, Math.max(0, Math.trunc(yearsCompleted)));
     return {
       success: true,
       data: {
         membershipStatus: m.membership_status,
-        yearsCompleted: m.honorary_years_completed || 0,
+        yearsCompleted,
         yearsRequired: 10,
         startDate: m.honorary_start_date,
-        remainingYears: Math.max(0, 10 - (m.honorary_years_completed || 0)),
-        isConverted: m.membership_status === 'Regular' && m.honorary_years_completed >= 10
+        remainingYears: Math.max(0, 10 - yearsCompleted),
+        isConverted: m.membership_status === 'Regular' && yearsCompleted >= 10
       }
     };
   } catch (error) {
@@ -2061,6 +2081,154 @@ ipcMain.handle('members:dashboard', async (event) => {
   }
 });
 
+// ===== MEMBER LOCATION FILTER IPC HANDLERS =====
+
+ipcMain.handle('members:region-list', async (event) => {
+  const g = authGuard(event);
+  if (!g.ok) return { success: false, error: g.error };
+  try {
+    const pool = db.getPool();
+    const [rows] = await pool.execute(
+      `SELECT r.id, r.name, COUNT(DISTINCT m.Id)::int AS cnt
+       FROM members m
+       JOIN ref_provinces p ON m.province_id = p.id
+       JOIN ref_regions r ON p.region_id = r.id
+       JOIN ref_municipalities mu ON m.municipality_id = mu.id
+       JOIN ref_barangays b ON m.barangay_id = b.id
+       GROUP BY r.id, r.name
+       ORDER BY cnt DESC, r.name ASC`
+    );
+    return { success: true, data: rows };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('members:municipality-list', async (event, { regionId } = {}) => {
+  const g = authGuard(event);
+  if (!g.ok) return { success: false, error: g.error };
+  try {
+    if (!regionId) return { success: true, data: [] };
+    const pool = db.getPool();
+    const [rows] = await pool.execute(
+      `SELECT mu.id, mu.name, COUNT(DISTINCT m.Id)::int AS cnt
+       FROM members m
+       JOIN ref_provinces p ON m.province_id = p.id
+       JOIN ref_regions r ON p.region_id = r.id
+       JOIN ref_municipalities mu ON m.municipality_id = mu.id
+       JOIN ref_barangays b ON m.barangay_id = b.id
+       WHERE p.region_id = ?
+       GROUP BY mu.id, mu.name
+       ORDER BY cnt DESC, mu.name ASC`,
+      [regionId]
+    );
+    return { success: true, data: rows };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('members:barangay-list', async (event, { municipalityId } = {}) => {
+  const g = authGuard(event);
+  if (!g.ok) return { success: false, error: g.error };
+  try {
+    if (!municipalityId) return { success: true, data: [] };
+    const pool = db.getPool();
+    const [rows] = await pool.execute(
+      `SELECT b.id, b.name, COUNT(DISTINCT m.Id)::int AS cnt
+       FROM members m
+       JOIN ref_provinces p ON m.province_id = p.id
+       JOIN ref_regions r ON p.region_id = r.id
+       JOIN ref_municipalities mu ON m.municipality_id = mu.id
+       JOIN ref_barangays b ON m.barangay_id = b.id
+       WHERE b.municipality_id = ?
+       GROUP BY b.id, b.name
+       ORDER BY cnt DESC, b.name ASC`,
+      [municipalityId]
+    );
+    return { success: true, data: rows };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('members:filtered-list', async (event, { regionId, municipalityId, barangayId, page = 1, pageSize = 50 } = {}) => {
+  const g = authGuard(event);
+  if (!g.ok) return { success: false, error: g.error };
+  try {
+    const pool = db.getPool();
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const safePageSize = Math.min(Math.max(1, parseInt(pageSize, 10) || 50), 500);
+    const offset = (safePage - 1) * safePageSize;
+    let where = 'WHERE 1=1';
+    const params = [];
+    if (regionId) {
+      where += ' AND p.region_id = ?';
+      params.push(regionId);
+    }
+    if (municipalityId) {
+      where += ' AND m.municipality_id = ?';
+      params.push(municipalityId);
+    }
+    if (barangayId) {
+      where += ' AND m.barangay_id = ?';
+      params.push(barangayId);
+    }
+    const [countRows] = await pool.execute(
+      `SELECT COUNT(*) as total FROM members m JOIN ref_provinces p ON m.province_id=p.id JOIN ref_regions r ON p.region_id=r.id JOIN ref_municipalities mu ON m.municipality_id=mu.id JOIN ref_barangays b ON m.barangay_id=b.id ${where}`,
+      params
+    );
+    const total = parseInt(countRows[0].total, 10) || 0;
+    const [rows] = await pool.execute(
+      `SELECT m.Id, m.af_no, m.full_name, m.contact_no, m.msc, m.member_status, m.membership_status,
+        m.honorary_years_completed,
+        r.name as region_name,
+        p.name as province_name,
+        mu.name as municipality_name,
+        b.name as barangay_name
+       FROM members m
+       JOIN ref_provinces p ON m.province_id=p.id
+       JOIN ref_regions r ON p.region_id=r.id
+       JOIN ref_municipalities mu ON m.municipality_id=mu.id
+       JOIN ref_barangays b ON m.barangay_id=b.id
+       ${where} ORDER BY m.full_name LIMIT ? OFFSET ?`,
+      [...params, safePageSize, offset]
+    );
+    return { success: true, data: rows, total, page: safePage, pageSize: safePageSize };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('members:filtered-count', async (event, { regionId, municipalityId, barangayId } = {}) => {
+  const g = authGuard(event);
+  if (!g.ok) return { success: false, error: g.error };
+  try {
+    const pool = db.getPool();
+    let where = 'WHERE 1=1';
+    const params = [];
+    if (regionId) {
+      where += ' AND p.region_id = ?';
+      params.push(regionId);
+    }
+    if (municipalityId) {
+      where += ' AND m.municipality_id = ?';
+      params.push(municipalityId);
+    }
+    if (barangayId) {
+      where += ' AND m.barangay_id = ?';
+      params.push(barangayId);
+    }
+    const [rows] = await pool.execute(
+      `SELECT COUNT(*) as total FROM members m JOIN ref_provinces p ON m.province_id=p.id JOIN ref_regions r ON p.region_id=r.id JOIN ref_municipalities mu ON m.municipality_id=mu.id JOIN ref_barangays b ON m.barangay_id=b.id ${where}`,
+      params
+    );
+    return { success: true, data: { total: parseInt(rows[0].total, 10) || 0 } };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
 // ===== REMITTANCE IPC HANDLERS =====
 
 ipcMain.handle('remittances:getCurrentDraft', async (event) => {
@@ -2251,13 +2419,27 @@ if (remittance.Id) {
         const savings = parseFloat(d.Savings) || 0;
         // Defense-in-depth: MF must be 0 for MSC-only or HDA-only remittances
         if (d.paymentPurpose === 'msc' || d.paymentPurpose === 'hda') mf = 0;
+        const [matchingMembers] = await conn.execute(
+          'SELECT Id, full_name, sales_coordinator_id, mf_locked, mf_locked_amount FROM members WHERE af_no = ?',
+          [d.AFNo]
+        );
+        const memberId = matchingMembers.length > 0 ? matchingMembers[0].Id : null;
+        const salesCoordinatorId = matchingMembers.length > 0 ? matchingMembers[0].sales_coordinator_id : null;
+        // Server-side MF lock: once a member's fee is locked after the 1st
+        // renewal, normal remittance entry can neither change nor omit it.
+        if (memberId && matchingMembers[0].mf_locked) {
+          const lockedMf = Number(matchingMembers[0].mf_locked_amount) || 0;
+          if (lockedMf > 0) {
+            if (mf > 0 && Math.abs(mf - lockedMf) > 0.01) {
+              throw new Error(`Membership fee for ${d.MemberName || d.AFNo || 'this member'} is locked at ₱${lockedMf.toFixed(2)} and cannot be changed.`);
+            }
+            if (d.paymentPurpose === 'mf' || d.paymentPurpose === 'both') mf = lockedMf;
+          }
+        }
         const total = Math.round((mf + msc + hda) * 100) / 100;
         const com = calcComServer(mf, msc, d.paymentPurpose, cfg);
         const netDeposit = Math.round((total - com) * 100) / 100;
         netTotal = Math.round((netTotal + netDeposit) * 100) / 100;
-        const [matchingMembers] = await conn.execute('SELECT Id, full_name, sales_coordinator_id FROM members WHERE af_no = ?', [d.AFNo]);
-        const memberId = matchingMembers.length > 0 ? matchingMembers[0].Id : null;
-        const salesCoordinatorId = matchingMembers.length > 0 ? matchingMembers[0].sales_coordinator_id : null;
         const [detailResult] = await conn.execute(`INSERT INTO remittance_details (RemittanceId,MemberId,AFNo,MemberName,SalesCoordinator,MF,MSC,HDA,Savings,Total,COM,NetDeposit) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
           [remittance.Id, memberId, d.AFNo || '', d.MemberName || '', d.SalesCoordinator || '', mf, msc, hda, savings, total, com, netDeposit]);
         const detailId = detailResult.insertId;
@@ -2286,7 +2468,12 @@ if (remittance.Id) {
         if (statusCompleted && memberId && BusinessRules.isQualifyingMF(mf)) {
           if (!alreadyProcessedMembers.has(memberId) && !renewedMembers.has(memberId)) {
             renewedMembers.add(memberId);
-            await handleMemberRenewal(memberId, conn);
+            await handleMemberRenewal(memberId, conn, {
+              remittanceId: remittance.Id,
+              remittanceDetailId: detailId,
+              mf,
+              dateDeposit: remittance.DateDeposit || fmtLocal()
+            });
           }
         }
       }
@@ -2837,7 +3024,7 @@ ipcMain.handle('deathcases:list', async (event) => {
 
 ipcMain.handle('deathcases:process', async (event, { memberId, deceasedName, dateOfDeath, causeOfDeath, beneficiary, processedBy }) => {
   try {
-    const g = authGuard(event);
+    const g = authGuard(event, ['Admin', 'Branch Manager']);
     if (!g.ok) return { success: false, error: g.error };
     const pool = db.getPool();
     const locked = await rejectIfLocked(pool);
@@ -3189,6 +3376,83 @@ ipcMain.handle('soa:transactions', async (event, { memberId, page = 1, pageSize 
   }
 });
 
+ipcMain.handle('soa:death-deductions', async (event, { memberId }) => {
+  const g = authGuard(event);
+  if (!g.ok) return { success: false, error: g.error };
+  try {
+    if (memberId == null || memberId === undefined) {
+      return { success: false, error: 'Invalid member ID' };
+    }
+    const pool = db.getPool();
+    const [rows] = await pool.execute(
+      'SELECT dd.Id, dd.Amount, dd.DeductedAt, dc.DeceasedName, dc.CauseOfDeath, dc.Beneficiary, dc.DateOfDeath\n' +
+      'FROM damayan_deductions dd\n' +
+      'JOIN death_cases dc ON dd.DeathCaseId = dc.Id\n' +
+      'WHERE dd.MemberId = ?\n' +
+      'ORDER BY dd.DeductedAt DESC',
+      [memberId]
+    );
+    return { success: true, data: rows };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('soa:death-deduction-monthly', async (event, { memberId, year } = {}) => {
+  const g = authGuard(event);
+  if (!g.ok) return { success: false, error: g.error };
+  try {
+    if (memberId == null || memberId === undefined) {
+      return { success: false, error: 'Invalid member ID' };
+    }
+    const pool = db.getPool();
+    const currentYear = new Date().getFullYear();
+    const parsedYear = parseInt(year, 10);
+    const selectedYear = Number.isInteger(parsedYear) && parsedYear > 0 ? parsedYear : currentYear;
+    const [rows] = await pool.execute(
+      'SELECT EXTRACT(MONTH FROM dd.DeductedAt)::int AS month, COUNT(*) AS deaths, COALESCE(SUM(dd.Amount),0) AS amount\n' +
+      'FROM damayan_deductions dd\n' +
+      'WHERE dd.MemberId = ? AND EXTRACT(YEAR FROM dd.DeductedAt)::int = ?\n' +
+      'GROUP BY EXTRACT(MONTH FROM dd.DeductedAt)::int\n' +
+      'ORDER BY month',
+      [memberId, selectedYear]
+    );
+    const [yearRows] = await pool.execute(
+      'SELECT DISTINCT EXTRACT(YEAR FROM dd.DeductedAt)::int AS year\n' +
+      'FROM damayan_deductions dd\n' +
+      'WHERE dd.MemberId = ?\n' +
+      'ORDER BY year DESC',
+      [memberId]
+    );
+    const [memberRows] = await pool.execute(
+      'SELECT registration_date FROM members WHERE Id = ?',
+      [memberId]
+    );
+    const regValue = memberRows.length > 0 ? memberRows[0].registration_date : null;
+    const regYear = regValue
+      ? (regValue instanceof Date ? regValue.getFullYear() : parseInt(String(regValue).slice(0, 4), 10))
+      : null;
+    const recordYears = yearRows
+      .map(r => parseInt(r.year, 10))
+      .filter(y => Number.isInteger(y) && y > 0);
+    let maxYear = currentYear;
+    recordYears.forEach(y => { if (y > maxYear) maxYear = y; });
+    let minYear = currentYear - 1;
+    if (Number.isInteger(regYear) && regYear > 0 && regYear < minYear) minYear = regYear;
+    recordYears.forEach(y => { if (y < minYear) minYear = y; });
+    minYear = Math.max(minYear, maxYear - 10);
+    const years = [];
+    for (let y = maxYear; y >= minYear; y--) years.push(y);
+    if (!years.includes(selectedYear)) {
+      years.push(selectedYear);
+      years.sort((a, b) => b - a);
+    }
+    return { success: true, year: selectedYear, months: rows, years };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
 // ===== REPORTS IPC =====
 
 ipcMain.handle('reports:get', async (event, { type, params }) => {
@@ -3248,7 +3512,8 @@ ipcMain.handle('reports:get', async (event, { type, params }) => {
           }
         }
         sql = `
-          SELECT m.Id, m.af_no, m.full_name, m.complete_address as address, m.district, m.membership_status,
+          SELECT m.Id, m.af_no, m.full_name, m.contact_no, m.complete_address as address, m.district, m.membership_status,
+                 m.honorary_years_completed,
                  m.renewal_date, m.membership_fee,
                  m.msc, m.member_status,
                  bc.FullName as BarangayCoordinator,
@@ -3290,13 +3555,13 @@ ipcMain.handle('reports:get', async (event, { type, params }) => {
         queryParams = mmlParams;
         break;
       case 'active-members':
-        sql = "SELECT * FROM members WHERE member_status='Active' ORDER BY full_name";
+        sql = "SELECT m.* FROM members m WHERE m.member_status='Active' ORDER BY m.full_name";
         break;
       case 'inactive-members':
-        sql = "SELECT * FROM members WHERE member_status='Inactive' ORDER BY full_name";
+        sql = "SELECT m.* FROM members m WHERE m.member_status='Inactive' ORDER BY m.full_name";
         break;
       case 'deceased-members':
-        sql = "SELECT * FROM members WHERE member_status='Deceased' ORDER BY full_name";
+        sql = "SELECT m.* FROM members m WHERE m.member_status='Deceased' ORDER BY m.full_name";
         break;
       case 'monthly-remittance':
         sql = `SELECT r.RemittanceNo as RemittanceNo, r.DateDeposit as Date,
@@ -3396,6 +3661,7 @@ ipcMain.handle('reports:get', async (event, { type, params }) => {
                  sc.FullName as SalesCoordinator,
                  prov.name as province_name, mun.name as municipality_name, brgy.name as barangay_name,
                  m.membership_status,
+                 m.honorary_years_completed,
                  m.registration_date,
                  m.renewal_date,
                  (m.renewal_date - CURRENT_DATE) as days_remaining,
@@ -3481,6 +3747,8 @@ ipcMain.handle('reports:get', async (event, { type, params }) => {
                  bc.BarangayAssigned as Barangay,
                  sc.FullName as SalesCoordinator,
                  prov.name as province_name, mun.name as municipality_name, brgy.name as barangay_name,
+                 m.membership_status,
+                 m.honorary_years_completed,
                  (COALESCE(deposits.total_msc, 0) - COALESCE(deductions.total_ded, 0) - COALESCE(hda_ded.total_ded, 0)) as computed_balance,
                  ${REQUIRED_MSC} as required_msc,
                  (${REQUIRED_MSC} - (COALESCE(deposits.total_msc, 0) - COALESCE(deductions.total_ded, 0) - COALESCE(hda_ded.total_ded, 0))) as balance_shortage,
@@ -4094,7 +4362,20 @@ ipcMain.handle('settings:restore', async (event, { filepath }) => {
       proc.on('error', (err) => resolve({ code: -1, errMsg: err.message }));
     });
 
-    const finalize = (result) => {
+    const finalize = async (result) => {
+      // A restore replaces the whole public schema with whatever the backup
+      // contains. Backups made by older versions predate newer tables/columns
+      // (e.g. member_renewals and the mf_locked_* columns), so re-apply the
+      // idempotent schema and migrations immediately. Without this, every save
+      // that touches a newer table fails with "relation ... does not exist"
+      // until the app is restarted.
+      let migrationsError = null;
+      try {
+        await runMigrations(db.getPool());
+      } catch (err) {
+        migrationsError = err;
+        console.error('Post-restore migrations failed:', err && err.message ? err.message : err);
+      }
       try {
         db.getPool().execute(
           "INSERT INTO notifications (member_id, type, title, message, priority) VALUES (NULL, ?, 'Database Restore " + (result.success ? 'Completed' : 'Failed') + "', ?, ?)",
@@ -4111,6 +4392,13 @@ ipcMain.handle('settings:restore', async (event, { filepath }) => {
           try { startSyncPolling(); } catch (_) { /* restart background polling */ }
           try { mainWindow.webContents.reloadIgnoringCache(); } catch (_) {}
         }, 1200);
+      }
+      if (migrationsError) {
+        const base = result.error ? `${result.error} ` : '';
+        return {
+          success: false,
+          error: `${base}The restore finished but the post-restore schema upgrade failed: ${migrationsError.message}`
+        };
       }
       return result;
     };
@@ -5304,33 +5592,105 @@ async function checkOverdueRemittances() {
 
 // ===== RENEWAL HANDLER =====
 
-async function handleMemberRenewal(memberId, pool) {
+async function handleMemberRenewal(memberId, pool, renewal) {
   try {
     // Get member with membership info
     const [members] = await pool.execute(
-      'SELECT Id, full_name, af_no, registration_date, renewal_date, last_renewed_date, membership_status, honorary_years_completed, honorary_start_date FROM members WHERE Id = ?',
+      'SELECT Id, full_name, af_no, registration_date, renewal_date, last_renewed_date, "CreatedAt", membership_status, honorary_years_completed, honorary_start_date, mf_locked, mf_locked_amount FROM members WHERE Id = ?',
       [memberId]
     );
     if (members.length === 0) return;
 
     const member = members[0];
 
-    // Skip if this is the initial registration MF payment (member registered within the last 90
-    // days and has never had a qualifying renewal before). The initial fee must not extend the
-    // membership term by an extra year.
+    // Skip if this is the initial registration MF payment (member has never had a
+    // qualifying renewal before). The initial fee must not extend the membership
+    // term by an extra year. Two cases count as the initial fee:
+    //   1. The member was registered within the last 90 days, or the registration
+    //      date is still in the future (a payment cannot renew a term that has
+    //      not started yet).
+    //   2. The member record itself was created within the last 90 days while the
+    //      registration date is backdated beyond that window. Without this,
+    //      imported/backdated records have their registration payment mistaken
+    //      for a renewal, pushing the term from registration + 1 to registration + 2.
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-    if (!member.last_renewed_date && member.registration_date) {
+    // The current payment is already inserted when this handler runs, so a
+    // count above one proves the member paid a qualifying MF before. Count
+    // EVERY completed qualifying payment, including the initial registration
+    // batch (remittance Id < 11): that batch is not a renewal, but it is still
+    // the member's first MF payment. Without it, a member registered in the
+    // initial batch would have their first genuine renewal mistaken for the
+    // registration fee and skipped by the 90-day grace check below.
+    const [mfCountRows] = await pool.execute(
+      `SELECT COUNT(*) AS cnt FROM remittance_details rd
+       JOIN remittances r ON r."Id" = rd."RemittanceId"
+       WHERE rd."MemberId" = ? AND rd."MF" IN (?, ?) AND r."Status" = 'Completed'`,
+      [memberId, BusinessRules.RULES.MF_DEFAULT, BusinessRules.RULES.MF_ALT]
+    );
+    const isFirstMfPayment = (Number(mfCountRows[0] && mfCountRows[0].cnt) || 0) <= 1;
+    if (isFirstMfPayment && !member.last_renewed_date && member.registration_date) {
       const regDate = new Date(member.registration_date);
       regDate.setHours(0, 0, 0, 0);
       const daysSinceReg = Math.round((today.getTime() - regDate.getTime()) / (1000 * 60 * 60 * 24));
-      if (daysSinceReg >= 0 && daysSinceReg <= 90) return;
+      if (daysSinceReg <= 90) return;
+      if (member.CreatedAt) {
+        const createdAt = new Date(member.CreatedAt);
+        createdAt.setHours(0, 0, 0, 0);
+        const daysSinceCreated = Math.round((today.getTime() - createdAt.getTime()) / (1000 * 60 * 60 * 24));
+        if (daysSinceCreated >= 0 && daysSinceCreated <= 90) return;
+      }
     }
 
-    // ===== HONORARY MEMBER TRACKING (count annual payments only) =====
+    // ===== MEMBERSHIP FEE LEDGER AND 1ST-RENEWAL LOCK =====
+    // Record this genuine renewal exactly once per member/remittance. The ledger
+    // is the authoritative renewal history; the unique constraint makes re-saves
+    // and duplicate detail rows harmless. Once a member completes their first
+    // genuine renewal, the MF selected on that renewal becomes permanent, so the
+    // 2nd renewal is already locked and must reuse the same amount.
+    if (renewal && renewal.remittanceId != null && Number(renewal.remittanceId) >= 11) {
+      const renewedAt = renewal.dateDeposit ? fmtLocal(renewal.dateDeposit) : fmtLocal(today);
+      await pool.execute(
+        `INSERT INTO member_renewals (member_id, remittance_id, remittance_detail_id, mf, renewed_at)
+         VALUES (?,?,?,?,?) ON CONFLICT (member_id, remittance_id) DO NOTHING`,
+        [memberId, renewal.remittanceId, renewal.remittanceDetailId || null, renewal.mf, renewedAt]
+      );
+    }
+    const [ledgerCountRows] = await pool.execute(
+      'SELECT COUNT(*) AS cnt FROM member_renewals WHERE member_id = ?',
+      [memberId]
+    );
+    const renewalCount = Number(ledgerCountRows[0] && ledgerCountRows[0].cnt) || 0;
+    const lockDecision = BusinessRules.mfLockDecision(renewalCount, renewal ? renewal.mf : null, {
+      locked: !!member.mf_locked,
+      amount: member.mf_locked_amount == null ? null : Number(member.mf_locked_amount)
+    });
+    if (lockDecision.locked && !member.mf_locked) {
+      const [lockRenewal] = await pool.execute(
+        'SELECT mf, renewed_at FROM member_renewals WHERE member_id = ? ORDER BY renewed_at ASC, id ASC LIMIT 1',
+        [memberId]
+      );
+      if (lockRenewal.length > 0) {
+        const lockedAmount = Number(lockRenewal[0].mf);
+        const lockedAt = lockRenewal[0].renewed_at;
+        await pool.execute(
+          `UPDATE members
+           SET membership_fee = ?, mf_locked = TRUE, mf_locked_amount = ?, mf_locked_at = ?
+           WHERE Id = ? AND (mf_locked IS NULL OR mf_locked = FALSE)`,
+          [lockedAmount, lockedAmount, lockedAt, memberId]
+        );
+      }
+    }
+
+    // ===== HONORARY MEMBER TRACKING (count annual renewals only) =====
     if (member.membership_status === 'Honorary') {
       const currentYears = member.honorary_years_completed || 0;
-      const newYears = currentYears + 1;
+      // The ledger is authoritative for genuine renewals and excludes the
+      // registration fee. Use its count for ledger-eligible payments so a
+      // re-saved remittance cannot inflate the badge; keep the legacy
+      // increment for payments outside the ledger.
+      const ledgerEligible = renewal && renewal.remittanceId != null && Number(renewal.remittanceId) >= 11;
+      const newYears = ledgerEligible ? renewalCount : currentYears + 1;
 
       if (newYears >= 10) {
         await pool.execute(

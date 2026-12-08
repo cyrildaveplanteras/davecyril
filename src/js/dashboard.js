@@ -91,6 +91,110 @@ async function renderDashboardImpl() {
     <div class="dash-kpi-card"><div class="dash-kpi-top"><div class="dash-kpi-icon orange"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg></div></div><div class="dash-kpi-value" id="kpiCompanyFund">\u20B10.00</div><div class="dash-kpi-label">Company Fund</div><div class="dash-kpi-trend" id="trendCompany"></div></div>
   </div>
 
+  <!-- MEMBERS BY LOCATION -->
+  <div class="members-by-location">
+    <div class="mbL-header">
+      <div class="mbL-header-title">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+        <h3>Members by Location</h3>
+      </div>
+    </div>
+    <div class="mbL-grid">
+      <div class="mbL-card mbL-card--region">
+        <div class="mbL-card-head">
+          <span class="mbL-card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="10" r="3"/><path d="M12 22s7-6.2 7-12a7 7 0 1 0-14 0c0 5.8 7 12 7 12z"/></svg></span>
+          <span class="mbL-card-label">Region</span>
+        </div>
+        <div class="mbL-list" id="locationRegionList" role="group" aria-label="Regions by member count">
+          <div class="mbL-list-empty">Loading regions...</div>
+        </div>
+      </div>
+      <div class="mbL-card mbL-card--municipality">
+        <div class="mbL-card-head">
+          <span class="mbL-card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 21h18"/><path d="M5 21V7l7-4 7 4v14"/><path d="M9 21v-6h6v6"/><path d="M9 10h.01"/><path d="M15 10h.01"/></svg></span>
+          <span class="mbL-card-label">Municipality</span>
+        </div>
+        <div class="mbL-list" id="locationMunicipalityList" role="group" aria-label="Municipalities by member count">
+          <div class="mbL-list-empty">Select a region to view municipalities</div>
+        </div>
+      </div>
+      <div class="mbL-card mbL-card--barangay">
+        <div class="mbL-card-head">
+          <span class="mbL-card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21V8l8-5 8 5v13"/><path d="M2 21h20"/><path d="M9 21v-6h6v6"/><path d="M8 10h.01"/><path d="M16 10h.01"/></svg></span>
+          <span class="mbL-card-label">Barangay</span>
+        </div>
+        <div class="mbL-list" id="locationBarangayList" role="group" aria-label="Barangays by member count">
+          <div class="mbL-list-empty">Select a region to view barangays</div>
+        </div>
+      </div>
+    </div>
+    <div class="mbL-summary">
+      <div class="mbL-summary-total">Total Members: <strong id="locationMemberCount">—</strong></div>
+      <div class="mbL-context" id="locationContext">Showing all members</div>
+      <button type="button" class="mbL-reset" onclick="resetLocationFilters()">Reset Filters</button>
+    </div>
+  </div>
+
+  <!-- MEMBER RECORDS REPORT -->
+  <div class="member-records-report report-result-wrap">
+    <div class="report-result-header">
+      <h3>Member Records</h3>
+      <span class="report-result-count" id="memberRecordsCount">—</span>
+    </div>
+
+    <div class="mml-summary-bar">
+      <div class="mml-summary-item">
+        <span class="mml-summary-label">Region</span>
+        <span class="mml-summary-value" id="memberRecordsRegion">All Regions</span>
+      </div>
+      <div class="mml-summary-item">
+        <span class="mml-summary-label">Municipality</span>
+        <span class="mml-summary-value" id="memberRecordsMunicipality">All Municipalities</span>
+      </div>
+      <div class="mml-summary-item">
+        <span class="mml-summary-label">Barangay</span>
+        <span class="mml-summary-value" id="memberRecordsBarangay">All Barangays</span>
+      </div>
+      <div class="mml-summary-item">
+        <span class="mml-summary-label">Total</span>
+        <span class="mml-summary-value" id="memberRecordsTotal">—</span>
+      </div>
+    </div>
+
+    <div class="card report-result-card member-records-card">
+      <div class="card-header">
+        <h3>Member Master List</h3>
+        <div class="btn-group">
+          <button type="button" class="btn btn-primary btn-sm" id="memberRecordsExportBtn" onclick="exportDashboardMemberRecordsCSV()">Export CSV</button>
+          <button type="button" class="btn btn-success btn-sm" id="memberRecordsPrintBtn" onclick="printDashboardMemberRecords()">Print</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="table-container mml-table-container">
+          <div class="mml-meta">
+            <span id="memberRecordsMeta">Generated from current location filters</span>
+            <span id="memberRecordsLimitNote"></span>
+          </div>
+          <table class="mml-report-table member-records-table">
+            <thead>
+              <tr>
+                <th>No.</th>
+                <th>Member's Name</th>
+                <th>Address</th>
+                <th>AF No.</th>
+                <th>Contact No.</th>
+                <th>MSC</th>
+                <th>Status</th>
+                <th>Membership</th>
+              </tr>
+            </thead>
+            <tbody id="memberRecordsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- CHARTS -->
   <div class="dash-chart-grid">
     <div class="dash-chart-card">
@@ -228,7 +332,7 @@ async function renderDashboardImpl() {
     </div>
     <div class="dash-quick-btn" onclick="navigateTo('soa')">
       <div class="dash-quick-btn-icon">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="17"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
       </div>
       <div class="dash-quick-btn-label">View Statement</div>
     </div>
@@ -242,6 +346,9 @@ async function renderDashboardImpl() {
 
 </div>
   `;
+
+  initLocationFiltersAfterRender();
+  renderMemberRecordsInDashboard();
 
   startDashClock();
   loadDashboardData();
@@ -262,6 +369,7 @@ function startDashClock() {
 }
 
 async function loadDashboardData() {
+  refreshLocationSectionInBackground();
   try {
     const result = await window.api.getDashboard();
     if (!result.success) {
@@ -1048,3 +1156,673 @@ document.addEventListener('change', function (e) {
     loadRCSWidget();
   }
 });
+
+// ===== MEMBERS BY LOCATION FILTERING =====
+
+let locationRegionList = [];
+let locationMunicipalityList = [];
+let locationBarangayList = [];
+let selectedLocationRegionId = null;
+let selectedLocationMunicipalityId = null;
+let selectedLocationBarangayId = null;
+let locationLoadId = 0;
+let locationRegionLoading = false;
+let locationMunicipalityLoading = false;
+let locationBarangayLoading = false;
+let locationRegionError = '';
+let locationMunicipalityError = '';
+let locationBarangayError = '';
+let memberRecordsRows = [];
+let memberRecordsLoadId = 0;
+
+const LOCATION_LEVEL_CONFIG = {
+  region: {
+    containerId: 'locationRegionList',
+    allLabel: 'All Regions',
+    clickHandler: 'selectLocationRegion',
+    emptyLabel: 'No regions with members yet.'
+  },
+  municipality: {
+    containerId: 'locationMunicipalityList',
+    allLabel: 'All Municipalities',
+    clickHandler: 'selectLocationMunicipality',
+    emptyLabel: 'No municipalities with members in this region.'
+  },
+  barangay: {
+    containerId: 'locationBarangayList',
+    allLabel: 'All Barangays',
+    clickHandler: 'selectLocationBarangay',
+    emptyLabel: 'No barangays with members in this municipality.'
+  }
+};
+
+function getLocationElement(id) {
+  return document.getElementById(id);
+}
+
+function setLocationText(id, text) {
+  const el = getLocationElement(id);
+  if (el) el.textContent = text;
+}
+
+function parseLocationId(value) {
+  const id = parseInt(value, 10);
+  return Number.isFinite(id) && id > 0 ? id : null;
+}
+
+function normalizeLocationRows(rows) {
+  return (Array.isArray(rows) ? rows : [])
+    .map(row => ({
+      id: parseLocationId(row && row.id),
+      name: String((row && row.name) || '').trim(),
+      count: Math.max(0, parseInt(row && row.cnt, 10) || 0)
+    }))
+    .filter(row => row.id && row.name)
+    .sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      return a.name.localeCompare(b.name);
+    });
+}
+
+function findLocationRow(rows, id) {
+  if (!id) return null;
+  return (Array.isArray(rows) ? rows : []).find(row => row.id === id) || null;
+}
+
+function getLocationSelectionName(rows, id, fallback) {
+  const row = findLocationRow(rows, id);
+  return row ? row.name : fallback;
+}
+
+function getLocationAggregateCounts() {
+  const regionTotal = locationRegionList.reduce((sum, row) => sum + row.count, 0);
+  const selectedRegion = findLocationRow(locationRegionList, selectedLocationRegionId);
+  const selectedMunicipality = findLocationRow(locationMunicipalityList, selectedLocationMunicipalityId);
+  const selectedBarangay = findLocationRow(locationBarangayList, selectedLocationBarangayId);
+
+  const municipalityTotal = selectedRegion ? selectedRegion.count : 0;
+  const barangayTotal = selectedMunicipality ? selectedMunicipality.count : 0;
+  const summaryTotal = selectedBarangay
+    ? selectedBarangay.count
+    : selectedMunicipality
+      ? selectedMunicipality.count
+      : selectedRegion
+        ? selectedRegion.count
+        : regionTotal;
+
+  return { regionTotal, municipalityTotal, barangayTotal, summaryTotal };
+}
+
+function renderLocationLevel(level, state = {}) {
+  const config = LOCATION_LEVEL_CONFIG[level];
+  if (!config) return;
+
+  const container = getLocationElement(config.containerId);
+  if (!container) return;
+
+  const previousScrollTop = container.scrollTop;
+
+  if (state.placeholder) {
+    container.innerHTML = `<div class="mbL-list-empty">${escapeHtml(state.placeholder)}</div>`;
+    container.scrollTop = 0;
+    return;
+  }
+
+  const rows = Array.isArray(state.rows) ? state.rows : [];
+  const selectedId = state.selectedId || null;
+  const allCount = Number.isFinite(state.allCount) ? state.allCount : 0;
+  const allSelected = !selectedId;
+
+  let html = `<button type="button" class="mbL-loc-row mbL-loc-row--all${allSelected ? ' is-selected' : ''}" onclick="${config.clickHandler}(null)" aria-pressed="${allSelected ? 'true' : 'false'}">
+    <span class="mbL-loc-name">${escapeHtml(config.allLabel)}</span>
+    <span class="mbL-badge">${allCount}</span>
+  </button>`;
+
+  if (rows.length === 0) {
+    html += `<div class="mbL-list-empty">${escapeHtml(config.emptyLabel)}</div>`;
+  } else {
+    html += rows.map(row => {
+      const selected = row.id === selectedId;
+      return `<button type="button" class="mbL-loc-row${selected ? ' is-selected' : ''}" onclick="${config.clickHandler}(${row.id})" aria-pressed="${selected ? 'true' : 'false'}">
+        <span class="mbL-loc-name" title="${escapeHtml(row.name)}">${escapeHtml(row.name)}</span>
+        <span class="mbL-badge">${row.count}</span>
+      </button>`;
+    }).join('');
+  }
+
+  container.innerHTML = html;
+  container.scrollTop = previousScrollTop;
+}
+
+function renderAllLocationLists() {
+  if (!getLocationElement('locationRegionList')) return;
+
+  const counts = getLocationAggregateCounts();
+
+  if (locationRegionLoading && locationRegionList.length === 0) {
+    renderLocationLevel('region', { placeholder: 'Loading regions...' });
+  } else if (locationRegionError && locationRegionList.length === 0) {
+    renderLocationLevel('region', { placeholder: locationRegionError });
+  } else {
+    renderLocationLevel('region', {
+      rows: locationRegionList,
+      selectedId: selectedLocationRegionId,
+      allCount: counts.regionTotal
+    });
+  }
+
+  if (!selectedLocationRegionId) {
+    renderLocationLevel('municipality', { placeholder: 'Select a region to view municipalities' });
+  } else if (locationMunicipalityLoading && locationMunicipalityList.length === 0) {
+    renderLocationLevel('municipality', { placeholder: 'Loading municipalities...' });
+  } else if (locationMunicipalityError && locationMunicipalityList.length === 0) {
+    renderLocationLevel('municipality', { placeholder: locationMunicipalityError });
+  } else {
+    renderLocationLevel('municipality', {
+      rows: locationMunicipalityList,
+      selectedId: selectedLocationMunicipalityId,
+      allCount: counts.municipalityTotal
+    });
+  }
+
+  if (!selectedLocationMunicipalityId) {
+    renderLocationLevel('barangay', {
+      placeholder: selectedLocationRegionId
+        ? 'Select a municipality to view barangays'
+        : 'Select a region to view barangays'
+    });
+  } else if (locationBarangayLoading && locationBarangayList.length === 0) {
+    renderLocationLevel('barangay', { placeholder: 'Loading barangays...' });
+  } else if (locationBarangayError && locationBarangayList.length === 0) {
+    renderLocationLevel('barangay', { placeholder: locationBarangayError });
+  } else {
+    renderLocationLevel('barangay', {
+      rows: locationBarangayList,
+      selectedId: selectedLocationBarangayId,
+      allCount: counts.barangayTotal
+    });
+  }
+
+  const hasRegionData = locationRegionList.length > 0 || (!locationRegionLoading && !locationRegionError);
+  setLocationText('locationMemberCount', hasRegionData ? String(counts.summaryTotal) : '—');
+  updateLocationLabels();
+}
+
+function updateLocationLabels() {
+  const parts = [];
+  if (selectedLocationRegionId) {
+    parts.push(`Region: ${getLocationSelectionName(locationRegionList, selectedLocationRegionId, 'Selected region')}`);
+  }
+  if (selectedLocationMunicipalityId) {
+    parts.push(`Municipality: ${getLocationSelectionName(locationMunicipalityList, selectedLocationMunicipalityId, 'Selected municipality')}`);
+  }
+  if (selectedLocationBarangayId) {
+    parts.push(`Barangay: ${getLocationSelectionName(locationBarangayList, selectedLocationBarangayId, 'Selected barangay')}`);
+  }
+  setLocationText('locationContext', parts.length ? parts.join(' • ') : 'Showing all members');
+}
+
+function updateDashboardMemberRecordsSummary() {
+  const regionName = getLocationSelectionName(locationRegionList, selectedLocationRegionId, 'All Regions');
+  const municipalityName = getLocationSelectionName(locationMunicipalityList, selectedLocationMunicipalityId, 'All Municipalities');
+  const barangayName = getLocationSelectionName(locationBarangayList, selectedLocationBarangayId, 'All Barangays');
+
+  setLocationText('memberRecordsRegion', regionName);
+  setLocationText('memberRecordsMunicipality', municipalityName);
+  setLocationText('memberRecordsBarangay', barangayName);
+
+  const meta = [
+    'Generated from current location filters:',
+    regionName,
+    municipalityName,
+    barangayName
+  ].join(' ');
+  setLocationText('memberRecordsMeta', meta);
+}
+
+async function loadMunicipalitiesForRegion(loadId, preferredMunicipalityId, preferredBarangayId, preserveExisting) {
+  const regionId = selectedLocationRegionId;
+  if (!regionId) return;
+
+  locationMunicipalityLoading = true;
+  locationMunicipalityError = '';
+
+  if (!preserveExisting) {
+    locationMunicipalityList = [];
+    selectedLocationMunicipalityId = null;
+    selectedLocationBarangayId = null;
+    locationBarangayList = [];
+    locationBarangayLoading = false;
+    locationBarangayError = '';
+  }
+
+  if (!preserveExisting || locationMunicipalityList.length === 0) {
+    renderAllLocationLists();
+  }
+
+  try {
+    if (!window.api || typeof window.api.getMemberMunicipalities !== 'function') {
+      throw new Error('Municipality API is unavailable');
+    }
+    const result = await window.api.getMemberMunicipalities(regionId);
+    if (loadId !== locationLoadId) return;
+    if (!result || result.success !== true || !Array.isArray(result.data)) {
+      throw new Error(result && result.error ? result.error : 'Failed to load municipalities');
+    }
+
+    locationMunicipalityList = normalizeLocationRows(result.data);
+    locationMunicipalityLoading = false;
+
+    if (preferredMunicipalityId && findLocationRow(locationMunicipalityList, preferredMunicipalityId)) {
+      selectedLocationMunicipalityId = preferredMunicipalityId;
+    } else {
+      selectedLocationMunicipalityId = null;
+    }
+
+    if (!selectedLocationMunicipalityId) {
+      selectedLocationBarangayId = null;
+      locationBarangayList = [];
+      locationBarangayLoading = false;
+      locationBarangayError = '';
+      renderAllLocationLists();
+      updateDashboardMemberRecordsSummary();
+      return;
+    }
+
+    renderAllLocationLists();
+    updateDashboardMemberRecordsSummary();
+    await loadBarangaysForMunicipality(loadId, preferredBarangayId, preserveExisting);
+  } catch (error) {
+    if (loadId !== locationLoadId) return;
+    console.error('[Dashboard] Failed to load municipalities:', error);
+    locationMunicipalityLoading = false;
+
+    if (locationMunicipalityList.length > 0) {
+      renderAllLocationLists();
+      updateDashboardMemberRecordsSummary();
+      return;
+    }
+
+    locationMunicipalityError = 'Unable to load municipalities.';
+    selectedLocationMunicipalityId = null;
+    selectedLocationBarangayId = null;
+    locationBarangayList = [];
+    locationBarangayLoading = false;
+    locationBarangayError = '';
+    renderAllLocationLists();
+    updateDashboardMemberRecordsSummary();
+  }
+}
+
+async function loadBarangaysForMunicipality(loadId, preferredBarangayId, preserveExisting) {
+  const municipalityId = selectedLocationMunicipalityId;
+  if (!municipalityId) return;
+
+  locationBarangayLoading = true;
+  locationBarangayError = '';
+
+  if (!preserveExisting) {
+    locationBarangayList = [];
+    selectedLocationBarangayId = null;
+  }
+
+  if (!preserveExisting || locationBarangayList.length === 0) {
+    renderAllLocationLists();
+  }
+
+  try {
+    if (!window.api || typeof window.api.getMemberBarangays !== 'function') {
+      throw new Error('Barangay API is unavailable');
+    }
+    const result = await window.api.getMemberBarangays(municipalityId);
+    if (loadId !== locationLoadId) return;
+    if (!result || result.success !== true || !Array.isArray(result.data)) {
+      throw new Error(result && result.error ? result.error : 'Failed to load barangays');
+    }
+
+    locationBarangayList = normalizeLocationRows(result.data);
+    locationBarangayLoading = false;
+
+    if (preferredBarangayId && findLocationRow(locationBarangayList, preferredBarangayId)) {
+      selectedLocationBarangayId = preferredBarangayId;
+    } else {
+      selectedLocationBarangayId = null;
+    }
+
+    renderAllLocationLists();
+    updateDashboardMemberRecordsSummary();
+  } catch (error) {
+    if (loadId !== locationLoadId) return;
+    console.error('[Dashboard] Failed to load barangays:', error);
+    locationBarangayLoading = false;
+
+    if (locationBarangayList.length > 0) {
+      renderAllLocationLists();
+      updateDashboardMemberRecordsSummary();
+      return;
+    }
+
+    locationBarangayError = 'Unable to load barangays.';
+    selectedLocationBarangayId = null;
+    renderAllLocationLists();
+    updateDashboardMemberRecordsSummary();
+  }
+}
+
+async function refreshLocationSection() {
+  if (!getLocationElement('locationRegionList')) return;
+
+  const loadId = ++locationLoadId;
+  const previousRegionId = selectedLocationRegionId;
+  const previousMunicipalityId = selectedLocationMunicipalityId;
+  const previousBarangayId = selectedLocationBarangayId;
+
+  locationRegionLoading = true;
+  locationRegionError = '';
+
+  if (locationRegionList.length === 0) {
+    renderAllLocationLists();
+  }
+
+  try {
+    if (!window.api || typeof window.api.getMemberRegions !== 'function') {
+      throw new Error('Region API is unavailable');
+    }
+    const result = await window.api.getMemberRegions();
+    if (loadId !== locationLoadId) return;
+    if (!result || result.success !== true || !Array.isArray(result.data)) {
+      throw new Error(result && result.error ? result.error : 'Failed to load regions');
+    }
+
+    locationRegionList = normalizeLocationRows(result.data);
+    locationRegionLoading = false;
+    selectedLocationRegionId = previousRegionId && findLocationRow(locationRegionList, previousRegionId)
+      ? previousRegionId
+      : null;
+
+    if (!selectedLocationRegionId) {
+      selectedLocationMunicipalityId = null;
+      selectedLocationBarangayId = null;
+      locationMunicipalityList = [];
+      locationBarangayList = [];
+      locationMunicipalityLoading = false;
+      locationBarangayLoading = false;
+      locationMunicipalityError = '';
+      locationBarangayError = '';
+      renderAllLocationLists();
+      updateDashboardMemberRecordsSummary();
+      return;
+    }
+
+    renderAllLocationLists();
+    updateDashboardMemberRecordsSummary();
+    await loadMunicipalitiesForRegion(loadId, previousMunicipalityId, previousBarangayId, true);
+  } catch (error) {
+    if (loadId !== locationLoadId) return;
+    console.error('[Dashboard] Failed to refresh location section:', error);
+    locationRegionLoading = false;
+    locationRegionError = 'Unable to load regions.';
+    renderAllLocationLists();
+    updateDashboardMemberRecordsSummary();
+  } finally {
+    if (loadId === locationLoadId) {
+      const selectionChanged = selectedLocationRegionId !== previousRegionId
+        || selectedLocationMunicipalityId !== previousMunicipalityId
+        || selectedLocationBarangayId !== previousBarangayId;
+      if (selectionChanged) renderMemberRecordsInDashboard();
+    }
+  }
+}
+
+function refreshLocationSectionInBackground() {
+  refreshLocationSection().catch(error => {
+    console.error('[Dashboard] Location refresh failed:', error);
+  });
+}
+
+function initLocationFiltersAfterRender() {
+  locationLoadId += 1;
+  selectedLocationRegionId = null;
+  selectedLocationMunicipalityId = null;
+  selectedLocationBarangayId = null;
+  locationRegionList = [];
+  locationMunicipalityList = [];
+  locationBarangayList = [];
+  locationRegionLoading = true;
+  locationMunicipalityLoading = false;
+  locationBarangayLoading = false;
+  locationRegionError = '';
+  locationMunicipalityError = '';
+  locationBarangayError = '';
+  renderAllLocationLists();
+  updateDashboardMemberRecordsSummary();
+}
+
+async function selectLocationRegion(regionId) {
+  const id = parseLocationId(regionId);
+  if (id === selectedLocationRegionId) return;
+
+  const loadId = ++locationLoadId;
+  selectedLocationRegionId = id;
+  selectedLocationMunicipalityId = null;
+  selectedLocationBarangayId = null;
+  locationMunicipalityList = [];
+  locationBarangayList = [];
+  locationMunicipalityError = '';
+  locationBarangayError = '';
+  locationMunicipalityLoading = !!id;
+  locationBarangayLoading = false;
+
+  renderAllLocationLists();
+  updateDashboardMemberRecordsSummary();
+  renderMemberRecordsInDashboard();
+
+  if (!id) return;
+  await loadMunicipalitiesForRegion(loadId, null, null, false);
+}
+
+async function selectLocationMunicipality(municipalityId) {
+  const id = parseLocationId(municipalityId);
+  if (id === selectedLocationMunicipalityId) return;
+
+  const loadId = ++locationLoadId;
+  selectedLocationMunicipalityId = id;
+  selectedLocationBarangayId = null;
+  locationBarangayList = [];
+  locationBarangayError = '';
+  locationBarangayLoading = !!id;
+
+  renderAllLocationLists();
+  updateDashboardMemberRecordsSummary();
+  renderMemberRecordsInDashboard();
+
+  if (!id) return;
+  await loadBarangaysForMunicipality(loadId, null, false);
+}
+
+function selectLocationBarangay(barangayId) {
+  const id = parseLocationId(barangayId);
+  if (id === selectedLocationBarangayId) return;
+
+  locationLoadId += 1;
+  locationRegionLoading = false;
+  locationMunicipalityLoading = false;
+  locationBarangayLoading = false;
+  selectedLocationBarangayId = id;
+  renderAllLocationLists();
+  updateDashboardMemberRecordsSummary();
+  renderMemberRecordsInDashboard();
+}
+
+function resetLocationFilters() {
+  selectedLocationRegionId = null;
+  selectedLocationMunicipalityId = null;
+  selectedLocationBarangayId = null;
+  locationMunicipalityList = [];
+  locationBarangayList = [];
+  locationMunicipalityLoading = false;
+  locationBarangayLoading = false;
+  locationMunicipalityError = '';
+  locationBarangayError = '';
+  locationRegionLoading = true;
+  locationRegionError = '';
+
+  renderAllLocationLists();
+  updateDashboardMemberRecordsSummary();
+  renderMemberRecordsInDashboard();
+  refreshLocationSectionInBackground();
+}
+
+function buildDashboardMemberAddress(member) {
+  return [member && member.barangay_name, member && member.municipality_name, member && member.region_name]
+    .map(part => String(part || '').trim())
+    .filter(Boolean)
+    .join(', ');
+}
+
+function renderMemberRecordsInDashboard() {
+  const tbody = document.getElementById('memberRecordsBody');
+  if (!tbody) return;
+
+  const countEl = document.getElementById('memberRecordsCount');
+  const totalEl = document.getElementById('memberRecordsTotal');
+  const limitEl = document.getElementById('memberRecordsLimitNote');
+  const loadId = ++memberRecordsLoadId;
+
+  memberRecordsRows = [];
+  updateDashboardMemberRecordsSummary();
+
+  tbody.innerHTML = '<tr><td colspan="8" class="text-center">Loading members for the selected location...</td></tr>';
+  if (countEl) countEl.textContent = '—';
+  if (totalEl) totalEl.textContent = '—';
+  if (limitEl) limitEl.textContent = '';
+
+  if (!window.api || typeof window.api.getMemberFilteredList !== 'function') {
+    console.error('[Dashboard] getMemberFilteredList is unavailable');
+    tbody.innerHTML = '<tr><td colspan="8" class="text-center" style="color:var(--danger)">Unable to load member records.</td></tr>';
+    return;
+  }
+
+  window.api.getMemberFilteredList({
+    regionId: selectedLocationRegionId,
+    municipalityId: selectedLocationMunicipalityId,
+    barangayId: selectedLocationBarangayId,
+    page: 1,
+    pageSize: 500
+  }).then(result => {
+    if (loadId !== memberRecordsLoadId) return;
+
+    if (!result || result.success !== true || !Array.isArray(result.data) || !Number.isSafeInteger(result.total) || result.total < 0) {
+      throw new Error('Invalid filtered member response');
+    }
+
+    const rows = result.data;
+    const total = result.total;
+    memberRecordsRows = rows;
+
+    if (countEl) countEl.textContent = `${total} members`;
+    if (totalEl) totalEl.textContent = String(total);
+    if (limitEl) limitEl.textContent = rows.length < total ? `Showing first ${rows.length} of ${total} matching members` : '';
+
+    if (rows.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="8" class="text-center">No members found for the selected location.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = rows.map((member, index) => `
+      <tr>
+        <td class="ml-mr-number">${index + 1}</td>
+        <td class="ml-mr-name">${escapeHtml(member.full_name || '') || '<span class="ml-na">—</span>'}</td>
+        <td class="ml-mr-address">${escapeHtml(buildDashboardMemberAddress(member)) || '<span class="ml-na">—</span>'}</td>
+        <td class="ml-mr-af">${escapeHtml(member.af_no || '') || '<span class="ml-na">—</span>'}</td>
+        <td class="ml-mr-contact">${escapeHtml(member.contact_no || '') || '<span class="ml-na">—</span>'}</td>
+        <td class="ml-mr-msc">${escapeHtml(member.msc || '') || '<span class="ml-na">—</span>'}</td>
+        <td class="ml-mr-status">${statusBadge(member.member_status || 'Active')}</td>
+        <td class="ml-mr-membership">${escapeHtml(formatMembershipProgress(member.membership_status, member.honorary_years_completed, member.renewal_count))}</td>
+      </tr>
+    `).join('');
+  }).catch(error => {
+    if (loadId !== memberRecordsLoadId) return;
+
+    console.error('[Dashboard] Failed to load filtered member records:', error);
+    memberRecordsRows = [];
+    if (countEl) countEl.textContent = '—';
+    if (totalEl) totalEl.textContent = '—';
+    if (limitEl) limitEl.textContent = '';
+    tbody.innerHTML = '<tr><td colspan="8" class="text-center" style="color:var(--danger)">Unable to load member records.</td></tr>';
+  });
+}
+
+function exportDashboardMemberRecordsCSV() {
+  if (!Array.isArray(memberRecordsRows) || memberRecordsRows.length === 0) return;
+
+  const headers = ['No.', "Member's Name", 'Address', 'AF No.', 'Contact No.', 'MSC', 'Status', 'Membership'];
+  const rows = memberRecordsRows.map((member, index) => [
+    String(index + 1),
+    member.full_name || '',
+    buildDashboardMemberAddress(member),
+    member.af_no || '',
+    member.contact_no || '',
+    member.msc || '',
+    member.member_status || 'Active',
+    formatMembershipProgress(member.membership_status, member.honorary_years_completed, member.renewal_count)
+  ].map(csvCell).join(','));
+
+  const csv = [headers.map(csvCell).join(','), ...rows].join('\r\n');
+  const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `member-records-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+function printDashboardMemberRecords() {
+  window.print();
+}
+
+function statusBadge(status) {
+  const statuses = {
+    Active: '<span style="display:inline-flex;align-items:center;gap:4px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.2);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:600;color:#059669;white-space:nowrap">Active</span>',
+    Inactive: '<span style="display:inline-flex;align-items:center;gap:4px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.15);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:600;color:#D97706;white-space:nowrap">Inactive</span>',
+    Deceased: '<span style="display:inline-flex;align-items:center;gap:4px;background:rgba(100,116,139,0.08);border:1px solid rgba(100,116,139,0.12);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:600;color:#64748B;white-space:nowrap">Deceased</span>',
+    Pending: '<span style="display:inline-flex;align-items:center;gap:4px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.12);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:600;color:#EF4444;white-space:nowrap">Pending Renewal</span>',
+    Honorary: '<span style="display:inline-flex;align-items:center;gap:4px;background:rgba(22,163,74,0.08);border:1px solid rgba(22,163,74,0.2);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:600;color:#16A34A;white-space:nowrap">Honorary</span>'
+  };
+  return statuses[status] || escapeHtml(status);
+}
+
+function renewalNeedsRenewal(renewalDate, mfPaymentCount) {
+  if (!renewalDate) return true;
+  if (!mfPaymentCount) return true;
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const rd = new Date(String(renewalDate).split('T')[0].split(' ')[0] + 'T00:00:00');
+  if (isNaN(rd.getTime())) return true;
+  const diffDays = Math.round((rd - today) / 86400000);
+  return diffDays <= 30;
+}
+
+function renderMembershipTypeBadge(membershipStatus, honoraryYears) {
+  if (membershipStatus === 'Honorary') {
+    const shownYears = honoraryDisplayYears(honoraryYears);
+    const pct = Math.min(100, (shownYears / 10) * 100);
+    return `<div title="Honorary progress: ${shownYears} of 10. Waiting for the next renewal." style="display:inline-flex;align-items:center;gap:6px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.15);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:600;color:#D97706;white-space:nowrap">
+      <span>Honorary</span>
+      <span style="font-weight:400;color:#A16207">${shownYears}/10</span>
+      <div style="width:32px;height:4px;background:#E2E8F0;border-radius:2px;overflow:hidden">
+        <div style="height:100%;width:${pct}%;background:linear-gradient(90deg,#F59E0B,#D97706);border-radius:2px"></div>
+      </div>
+    </div>`;
+  }
+  if (membershipStatus === 'Regular') {
+    return `<span style="display:inline-flex;align-items:center;gap:4px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.2);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:600;color:#059669;white-space:nowrap">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+      Regular
+    </span>`;
+  }
+  return `<span style="display:inline-flex;align-items:center;gap:4px;background:rgba(100,116,139,0.08);border:1px solid rgba(100,116,139,0.12);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:600;color:#64748B;white-space:nowrap">${escapeHtml(membershipStatus)}</span>`;
+}

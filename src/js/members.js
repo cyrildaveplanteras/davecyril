@@ -114,7 +114,13 @@ async function renderMemberRegistration(member = null) {
 
   const membershipStatus = isEditing ? (member.MembershipStatus || member.membership_status || 'Regular') : 'Regular';
   const _rules = (typeof window !== 'undefined' && window.BusinessRules) ? window.BusinessRules : null;
-  const membershipFee = isEditing ? (member.MembershipFee || member.membership_fee || 250) : (_rules ? _rules.RULES.MF_DEFAULT : 250);
+  const mfLocked = isEditing && !!(member.MfLocked || member.mf_locked);
+  let membershipFee = isEditing ? (member.MembershipFee || member.membership_fee || 250) : (_rules ? _rules.RULES.MF_DEFAULT : 250);
+  const mfLockedAmount = mfLocked
+    ? (Number(member.MfLockedAmount != null ? member.MfLockedAmount : member.mf_locked_amount) || Number(membershipFee) || 0)
+    : 0;
+  if (mfLocked && mfLockedAmount > 0) membershipFee = mfLockedAmount;
+  const mfLockedDate = mfLocked ? (member.MfLockedAt || member.mf_locked_at || '') : '';
   const msc = isEditing ? (member.Msc || member.msc || 300) : (_rules ? _rules.RULES.MSC_MINIMUM : 300);
   const overallPayment = isEditing ? (member.OverallPayment || member.overall_payment || (membershipFee + msc)) : (membershipFee + msc);
   const districtId = isEditing ? (member.BranchId || member.branch_id || '') : '';
@@ -184,7 +190,7 @@ async function renderMemberRegistration(member = null) {
               <select id="mMembershipStatus" onchange="onMembershipStatusChange()"><option value="Regular" ${membershipStatus === 'Regular' ? 'selected' : ''}>Regular</option><option value="Honorary" ${membershipStatus === 'Honorary' ? 'selected' : ''}>Honorary</option></select>
             </div>
             <div class="mr-field mr-field-full" id="mMembershipStatusInfo"></div>
-            <div class="mr-field"><label>Membership Fee (₱)</label><select id="mMembershipFee" onchange="updateOverallPayment()"><option value="250" ${membershipFee == 250 ? 'selected' : ''}>250</option><option value="350" ${membershipFee == 350 ? 'selected' : ''}>350</option></select></div>
+            <div class="mr-field"><label>Membership Fee (₱)</label><select id="mMembershipFee" onchange="updateOverallPayment()" ${mfLocked ? 'disabled title="Locked after the 1st renewal"' : ''}><option value="250" ${membershipFee == 250 ? 'selected' : ''}>250</option><option value="350" ${membershipFee == 350 ? 'selected' : ''}>350</option></select>${mfLocked ? `<div style="font-size:11px;color:#B45309;margin-top:4px">🔒 Locked at ₱${Number(mfLockedAmount).toFixed(2)} after the 1st renewal${mfLockedDate ? ` (${escapeHtml(String(mfLockedDate).slice(0, 10))})` : ''}. This fee can no longer be changed.</div>` : ''}</div>
             <div class="mr-field"><label>MSC (₱)</label><input type="number" id="mMsc" min="300" step="0.01" value="${msc}" oninput="updateOverallPayment()"></div>
             <div class="mr-field"><label>Overall Payment (₱)</label><input type="number" id="mOverallPayment" step="0.01" readonly value="${overallPayment}"></div>
           </div>
@@ -376,7 +382,10 @@ function renderMembershipStatusInfo(data) {
   const el = document.getElementById('mMembershipStatusInfo');
   if (!el) return;
   if (data.membershipStatus === 'Honorary' && !data.isConverted) {
-    const pct = Math.min(100, (data.yearsCompleted / data.yearsRequired) * 100);
+    const yearsRequired = Number(data.yearsRequired) || 10;
+    const yearsCompleted = Math.min(yearsRequired, honoraryDisplayYears(data.yearsCompleted));
+    const remainingYears = Math.max(0, yearsRequired - yearsCompleted);
+    const pct = Math.min(100, (yearsCompleted / yearsRequired) * 100);
     el.innerHTML = `
       <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;padding:16px;margin-top:4px">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
@@ -384,15 +393,15 @@ function renderMembershipStatusInfo(data) {
             <div style="font-weight:700;font-size:14px;color:#0F172A">Honorary Membership Progress</div>
             <div style="font-size:12px;color:#64748B;margin-top:2px">
               Started: ${data.startDate ? formatDate(data.startDate) : 'N/A'} &middot;
-              <strong>${data.yearsCompleted}/${data.yearsRequired}</strong> years completed
+              <strong>${yearsCompleted}/${yearsRequired}</strong> years completed
             </div>
           </div>
-          <div style="background:rgba(245,158,11,0.1);color:#D97706;font-weight:700;font-size:20px;padding:8px 16px;border-radius:10px;white-space:nowrap">${data.remainingYears} yr${data.remainingYears !== 1 ? 's' : ''} left</div>
+          <div style="background:rgba(245,158,11,0.1);color:#D97706;font-weight:700;font-size:20px;padding:8px 16px;border-radius:10px;white-space:nowrap">${remainingYears} yr${remainingYears !== 1 ? 's' : ''} left</div>
         </div>
         <div style="background:#E2E8F0;border-radius:8px;height:10px;overflow:hidden">
           <div style="background:linear-gradient(90deg,#F59E0B,#D97706);height:100%;width:${pct}%;border-radius:8px;transition:width 0.5s ease"></div>
         </div>
-        <div style="font-size:11px;color:#64748B;margin-top:8px">Complete <strong>${data.yearsRequired} annual payments</strong> to become a Regular Member with full benefits.</div>
+        <div style="font-size:11px;color:#64748B;margin-top:8px">Complete <strong>${yearsRequired} annual payments</strong> to become a Regular Member with full benefits.</div>
       </div>`;
   } else if (data.membershipStatus === 'Regular') {
     el.innerHTML = `
@@ -1302,6 +1311,10 @@ async function saveMember() {
     showToast('Please select a Barangay', 'error');
     return;
   }
+  if (data.Id && !['Admin', 'Branch Manager'].includes(getCurrentUser()?.role)) {
+    showToast('You do not have permission to edit member records', 'error');
+    return;
+  }
   showLoading();
   try {
     const result = await window.api.saveMember(data);
@@ -1460,7 +1473,7 @@ async function generateMemberFormHTML(member) {
   .field { display:flex; align-items:baseline; padding:2px 0; border-bottom:1px dotted #ddd; }
   .field:last-child { border-bottom:none; }
   .flbl { font-weight:bold; font-size:7.5pt; color:#222; min-width:75px; flex-shrink:0; }
-  .fval { flex:1; font-size:8.5pt; color:#000; padding-left:2px; border-bottom:1px solid #000; min-height:19px; }
+  .fval { flex:1; font-size:8.5pt; color:#000; padding-left:2px; border-bottom:1px solid #000; min-height:19px; white-space:normal; overflow-wrap:anywhere; word-wrap:break-word; }
   .fval.f { border-bottom:none; font-weight:500; }
   .field-row { display:flex; gap:14px; padding:2px 0; border-bottom:1px dotted #ddd; flex-wrap:wrap; }
   .field-row { display:flex; gap:16px; padding:2px 0; border-bottom:1px dotted #ddd; flex-wrap:wrap; align-items:center; }
@@ -1506,14 +1519,14 @@ async function generateMemberFormHTML(member) {
   .rep-fields { display:flex; gap:16px; flex-wrap:wrap; margin-bottom:6px; }
   .rep-fields .rf { display:flex; align-items:center; gap:3px; font-size:7.5pt; flex-wrap:wrap; }
   .rep-fields .rf .rfl { font-weight:bold; color:#333; }
-  .rep-fields .rf .rfv { border-bottom:1px solid #000; min-width:70px; padding:0 3px; font-size:7.5pt; }
+  .rep-fields .rf .rfv { border-bottom:1px solid #000; min-width:70px; padding:0 3px; font-size:7.5pt; white-space:normal; overflow-wrap:anywhere; word-wrap:break-word; }
   .rep-fields .rf .rfv.f { border-bottom:none; font-weight:500; }
   .rep-cols { display:flex; gap:12px; }
   .rep-col { flex:1; border:1px solid #999; padding:5px 8px; }
   .rep-col .rch { font-size:7pt; font-weight:bold; color:#1a4a2e; border-bottom:1px solid #b8860b; margin-bottom:3px; padding-bottom:2px; }
   .rep-col .rlin { display:flex; font-size:7pt; padding:1px 0; }
   .rep-col .rlin .rlbl { font-weight:bold; color:#444; min-width:65px; }
-  .rep-col .rlin .rval { flex:1; }
+  .rep-col .rlin .rval { flex:1; min-width:0; white-space:normal; overflow-wrap:anywhere; word-wrap:break-word; }
 
   /* ===== FOOTER ===== */
   .footer { background:#1a4a2e; border:1px solid #b8860b; text-align:center; padding:3px 0; margin-top:8px; }
@@ -1855,6 +1868,10 @@ async function exportMemberFormPDF() {
 }
 
 async function editMember(id) {
+  if (typeof canEditMemberRecords === 'function' && !canEditMemberRecords()) {
+    showToast('You do not have permission to edit member records', 'error');
+    return;
+  }
   showLoading();
   let result;
   try {
@@ -1877,6 +1894,9 @@ async function editMember(id) {
     BranchId: m.branch_id,
     MembershipStatus: m.membership_status,
     MembershipFee: m.membership_fee,
+    MfLocked: m.mf_locked,
+    MfLockedAmount: m.mf_locked_amount,
+    MfLockedAt: m.mf_locked_at,
     Msc: m.msc,
     OverallPayment: m.overall_payment,
     FullName: m.full_name,

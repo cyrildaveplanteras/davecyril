@@ -56,6 +56,7 @@
     // Membership lifecycle
     HONORARY_TO_REGULAR_YEARS: 10,
     INITIAL_MF_GRACE_DAYS: 90,
+    MF_LOCK_RENEWAL: 1, // MF becomes permanently locked after the 1st genuine renewal
     OVERDUE_REMITTANCE_DAYS: 15,
 
     // Payment milestones (₱)
@@ -115,6 +116,57 @@
     return RULES.MF_OPTIONS.indexOf(mfNum) !== -1;
   }
 
+  // MF lock decision for a genuine renewal.
+  //   renewalCount: number of completed genuine renewals INCLUDING the current one
+  //   mf: MF selected on the current renewal
+  //   state: { locked, amount } from the member record
+  // Returns the new { locked, amount }. Once locked, state is never changed.
+  // The lock is applied on the 1st genuine renewal, so the 2nd renewal is
+  // already locked and must reuse the 1st renewal's MF.
+  function mfLockDecision(renewalCount, mf, state) {
+    var current = state || { locked: false, amount: null };
+    if (current.locked) return { locked: true, amount: current.amount };
+    var count = parseInt(renewalCount, 10) || 0;
+    if (count >= RULES.MF_LOCK_RENEWAL && isQualifyingMF(mf)) {
+      return { locked: true, amount: parseFloat(mf) };
+    }
+    return { locked: !!current.locked, amount: current.amount || null };
+  }
+
+  // Reconstruct genuine renewals from qualifying MF payments.
+  // Deduplicates multiple detail rows belonging to the same remittance, ignores
+  // non-qualifying MF amounts, and excludes the initial registration fee (the
+  // first payment within INITIAL_MF_GRACE_DAYS of registration).
+  function classifyRenewalPayments(payments, registrationDate) {
+    function dateOf(value) {
+      if (!value) return null;
+      var d = new Date(String(value).slice(0, 10) + 'T00:00:00');
+      return isNaN(d.getTime()) ? null : d;
+    }
+    var seen = {};
+    var unique = [];
+    var list = payments || [];
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      if (!p || !isQualifyingMF(p.mf) || !dateOf(p.date)) continue;
+      var key = p.remittanceId == null ? 'row_' + i : String(p.remittanceId);
+      if (seen[key]) continue;
+      seen[key] = true;
+      unique.push(p);
+    }
+    unique.sort(function (a, b) {
+      var diff = dateOf(a.date).getTime() - dateOf(b.date).getTime();
+      if (diff) return diff;
+      return Number(a.remittanceId || 0) - Number(b.remittanceId || 0);
+    });
+    if (unique.length === 0) return unique;
+    var reg = dateOf(registrationDate);
+    if (reg && dateOf(unique[0].date).getTime() <= reg.getTime() + RULES.INITIAL_MF_GRACE_DAYS * 86400000) {
+      return unique.slice(1);
+    }
+    return unique;
+  }
+
   // Eligible for death benefit label given total paid.
   function deathBenefitLabel(totalPaid) {
     var total = parseFloat(totalPaid) || 0;
@@ -128,6 +180,8 @@
     calcCommission: calcCommission,
     calcMscCommission: calcMscCommission,
     isQualifyingMF: isQualifyingMF,
+    mfLockDecision: mfLockDecision,
+    classifyRenewalPayments: classifyRenewalPayments,
     deathBenefitLabel: deathBenefitLabel
   };
 });

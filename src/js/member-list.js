@@ -2,6 +2,26 @@ let memberListState = { page: 1, pageSize: 500, search: '', status: 'All', regis
 let selectedMemberId = null;
 let searchDebounceTimer = null;
 let memberListRequestId = 0;
+let memberListById = new Map();
+let memberActionMenuEl = null;
+let memberActionMenuButton = null;
+let memberActionMenuCloseTimer = null;
+let memberActionMenuPointerType = 'mouse';
+
+const MEMBER_MANAGEMENT_ROLES = ['Admin', 'Branch Manager'];
+
+function canManageMemberRecords() {
+  return MEMBER_MANAGEMENT_ROLES.includes(getCurrentUser()?.role);
+}
+
+// Encoders get a read-only Members List: no three-dot action menu is rendered.
+function canShowMemberActionMenu() {
+  return (getCurrentUser()?.role || 'Encoder') !== 'Encoder';
+}
+
+function canEditMemberRecords() {
+  return canManageMemberRecords();
+}
 
 function renewalNeedsRenewal(renewalDate, mfPaymentCount) {
   if (!renewalDate) return true;
@@ -16,10 +36,11 @@ function renewalNeedsRenewal(renewalDate, mfPaymentCount) {
 
 function renderMembershipTypeBadge(membershipStatus, honoraryYears) {
   if (membershipStatus === 'Honorary') {
-    const pct = Math.min(100, (honoraryYears / 10) * 100);
-    return `<div style="display:inline-flex;align-items:center;gap:6px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.15);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:600;color:#D97706;white-space:nowrap">
+    const shownYears = honoraryDisplayYears(honoraryYears);
+    const pct = Math.min(100, (shownYears / 10) * 100);
+    return `<div title="Honorary progress: ${shownYears} of 10. Waiting for the next renewal." style="display:inline-flex;align-items:center;gap:6px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.15);border-radius:6px;padding:3px 8px;font-size:11px;font-weight:600;color:#D97706;white-space:nowrap">
       <span>Honorary</span>
-      <span style="font-weight:400;color:#A16207">${honoraryYears}/10</span>
+      <span style="font-weight:400;color:#A16207">${shownYears}/10</span>
       <div style="width:32px;height:4px;background:#E2E8F0;border-radius:2px;overflow:hidden">
         <div style="height:100%;width:${pct}%;background:linear-gradient(90deg,#F59E0B,#D97706);border-radius:2px"></div>
       </div>
@@ -35,8 +56,10 @@ function renderMembershipTypeBadge(membershipStatus, honoraryYears) {
 }
 
 async function renderMemberList() {
+  closeMemberActionMenu();
+  initMemberActionMenu();
   const area = document.getElementById('contentArea');
-  const _canManage = ['Admin', 'Branch Manager'].includes(getCurrentUser()?.role);
+  const _canManage = canManageMemberRecords();
   area.innerHTML = `
     <div class="ml-wrapper">
       <div class="ml-toolbar">
@@ -115,8 +138,6 @@ async function renderMemberList() {
                 <th>Barangay</th>
                 <th>Complete Address</th>
                 <th>Barangay Coord.</th>
-                <th>Sales Coord.</th>
-                <th class="ml-print-hide">Actions</th>
               </tr>
             </thead>
             <tbody id="mlBody"></tbody>
@@ -126,20 +147,20 @@ async function renderMemberList() {
         <div class="ml-table-footer" id="mlPagination"></div>
       </div>
 
+      ${_canManage ? `
       <div class="ml-bottom-area">
         <div class="ml-bottom-actions">
           <button class="ml-btn ml-btn-secondary ml-btn-lg" id="mlMarkDeceasedBtn" onclick="markSelectedDeceased()">
             <span class="ml-btn-icon">&#9878;</span> Mark as Deceased
           </button>
-          ${_canManage ? `
           <button class="ml-btn ml-btn-orange ml-btn-lg" onclick="openBulkDeduction()">
             <span class="ml-btn-icon">&#128176;</span> Bulk Deduction
           </button>
           <button class="ml-btn ml-btn-purple ml-btn-lg" onclick="openHDADeduction()">
             <span class="ml-btn-icon">&#128176;</span> HDA Deduction
-          </button>` : ''}
+          </button>
         </div>
-      </div>
+      </div>` : ''}
     </div>`;
 
   const searchInput = document.getElementById('mlSearch');
@@ -213,10 +234,10 @@ async function renderMemberList() {
 }
 
 async function loadMemberList() {
+  closeMemberActionMenu();
   const tbody = document.getElementById('mlBody');
   if (!tbody) return;
-  const _canManage = ['Admin', 'Branch Manager'].includes(getCurrentUser()?.role);
-  tbody.innerHTML = '<tr><td colspan="18" class="text-center" style="padding:60px 20px;color:var(--text-light)"><div class="ml-loading-spinner"></div><div style="margin-top:12px;font-size:14px">Loading members...</div></td></tr>';
+  tbody.innerHTML = '<tr><td colspan="16" class="text-center" style="padding:60px 20px;color:var(--text-light)"><div class="ml-loading-spinner"></div><div style="margin-top:12px;font-size:14px">Loading members...</div></td></tr>';
 
   // Track the latest request so a stale (older) response can never overwrite a
   // newer search/filter result (race-condition guard).
@@ -234,7 +255,7 @@ async function loadMemberList() {
   } catch (err) {
     if (thisRequest !== memberListRequestId) return; // superseded by a newer request
     if (!document.body.contains(tbody)) return; // navigated away mid-request
-    tbody.innerHTML = `<tr><td colspan="18" class="text-center" style="padding:60px 20px;color:var(--danger)"><div style="font-size:40px;margin-bottom:12px;opacity:0.5">&#9888;</div><div style="font-size:15px;font-weight:600;margin-bottom:4px">Error Loading Members</div><div style="font-size:13px;color:var(--text-secondary)">${escapeHtml(err.message || 'Failed to load members')}</div></td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="16" class="text-center" style="padding:60px 20px;color:var(--danger)"><div style="font-size:40px;margin-bottom:12px;opacity:0.5">&#9888;</div><div style="font-size:15px;font-weight:600;margin-bottom:4px">Error Loading Members</div><div style="font-size:13px;color:var(--text-secondary)">${escapeHtml(err.message || 'Failed to load members')}</div></td></tr>`;
     return;
   }
 
@@ -242,16 +263,24 @@ async function loadMemberList() {
   if (!document.body.contains(tbody)) return; // navigated away mid-request
 
   if (!result.success) {
-    tbody.innerHTML = `<tr><td colspan="18" class="text-center" style="padding:60px 20px;color:var(--danger)"><div style="font-size:40px;margin-bottom:12px;opacity:0.5">&#9888;</div><div style="font-size:15px;font-weight:600;margin-bottom:4px">Error Loading Members</div><div style="font-size:13px;color:var(--text-secondary)">${escapeHtml(result.error)}</div></td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="16" class="text-center" style="padding:60px 20px;color:var(--danger)"><div style="font-size:40px;margin-bottom:12px;opacity:0.5">&#9888;</div><div style="font-size:15px;font-weight:600;margin-bottom:4px">Error Loading Members</div><div style="font-size:13px;color:var(--text-secondary)">${escapeHtml(result.error)}</div></td></tr>`;
     return;
   }
 
+  memberListById = new Map((result.data || []).map(m => [Number(m.Id), m]));
+
   if (result.data.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="18" class="text-center" style="padding:60px 20px;color:var(--text-light)"><div style="font-size:40px;margin-bottom:12px;opacity:0.3">&#128269;</div><div style="font-size:15px;font-weight:600;color:var(--text-secondary);margin-bottom:4px">No matching members found.</div><div style="font-size:13px;color:var(--text-light)">Try adjusting your search or filter criteria</div></td></tr>';
+    tbody.innerHTML = '<tr><td colspan="16" class="text-center" style="padding:60px 20px;color:var(--text-light)"><div style="font-size:40px;margin-bottom:12px;opacity:0.3">&#128269;</div><div style="font-size:15px;font-weight:600;color:var(--text-secondary);margin-bottom:4px">No matching members found.</div><div style="font-size:13px;color:var(--text-light)">Try adjusting your search or filter criteria</div></td></tr>';
   } else {
+    const showActionMenu = canShowMemberActionMenu();
     tbody.innerHTML = result.data.map(m => `
       <tr data-member-id="${m.Id}" onclick="selectMemberRow(this, ${m.Id})" class="${selectedMemberId === m.Id ? 'selected' : ''}">
-        <td><span class="ml-afno">${escapeHtml(m.af_no || '')}</span></td>
+        <td class="ml-afno-cell">
+          ${showActionMenu ? `<button type="button" class="ml-row-menu-btn" data-member-id="${m.Id}" aria-label="Actions for ${escapeHtml(m.full_name || m.af_no || 'member')}" aria-haspopup="menu" aria-expanded="false" onclick="event.stopPropagation(); toggleMemberActionMenu(this, event);">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
+          </button>` : ''}
+          <span class="ml-afno">${escapeHtml(m.af_no || '')}</span>
+        </td>
         <td><span class="ml-name">${escapeHtml(m.full_name || '')}</span></td>
         <td class="ml-cell-muted">${m.birth_date ? formatDate(m.birth_date) : '<span class="ml-na">—</span>'}</td>
         <td class="ml-cell-muted ml-cell-nowrap">${escapeHtml(m.gender || '')}</td>
@@ -259,37 +288,15 @@ async function loadMemberList() {
         <td class="ml-cell-nowrap">${statusBadge(m.member_status || 'Active')}</td>
         <td class="ml-cell-nowrap">${renderMembershipTypeBadge(m.membership_status || 'Regular', m.honorary_years_completed || 0)}</td>
         <td class="ml-cell-nowrap ${renewalNeedsRenewal(m.renewal_date, m.mf_payment_count) ? 'ml-renewal-due' : 'ml-renewal-ok'}">${m.renewal_date ? formatDate(m.renewal_date) : '<span class="ml-na">—</span>'}</td>
-        <td class="ml-cell-muted ml-cell-nowrap">${formatCurrency(m.membership_fee || 0)}</td>
+        <td class="ml-cell-muted ml-cell-nowrap">${formatCurrency(m.mf_locked && Number(m.mf_locked_amount) > 0 ? m.mf_locked_amount : (m.membership_fee || 0))}${m.mf_locked ? ` <span title="MF locked after the 1st renewal" style="font-size:11px">🔒</span>` : ''}</td>
         <td class="ml-cell-muted ml-cell-nowrap">${formatCurrency(parseFloat(m.computed_balance) || 0)}</td>
         <td class="ml-cell-muted">${escapeHtml(m.district || '') || '<span class="ml-na">—</span>'}</td>
         <td class="ml-cell-muted">${escapeHtml(m.province_name || '') || '<span class="ml-na">—</span>'}</td>
         <td class="ml-cell-muted">${escapeHtml(m.municipality_name || '') || '<span class="ml-na">—</span>'}</td>
         <td class="ml-cell-muted">${escapeHtml(m.barangay_name || '') || '<span class="ml-na">—</span>'}</td>
-        <td class="ml-cell-muted">${escapeHtml(m.complete_address || '') || '<span class="ml-na">—</span>'}</td>
+        <td class="ml-cell-muted">
+  ${(function() { if (m.complete_address || m.address) return (m.complete_address || m.address).replace(/\n/g, '<br>'); return `${m.sitio ? escapeHtml(m.sitio) + ', ' : ''}${escapeHtml(m.barangay_name || '') || '<span class="ml-na">—</span>'}${m.municipality_name ? ', ' + escapeHtml(m.municipality_name) : ''}${m.province_name ? ', ' + escapeHtml(m.province_name) : ''}`; })()}</td>
         <td class="ml-cell-muted">${escapeHtml(m.BarangayCoordinator || '') || '<span class="ml-na">—</span>'}</td>
-        <td class="ml-cell-muted">${escapeHtml(m.SalesCoordinator || '') || '<span class="ml-na">—</span>'}</td>
-        <td class="ml-cell-nowrap ml-print-hide">
-          <div class="ml-action-group">
-            <button class="ml-btn-icon-sm ml-btn-soa" onclick="event.stopPropagation(); viewSOAFromList(${m.Id})" title="View SOA">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-            </button>
-            <button class="ml-btn-icon-sm ml-btn-edit" onclick="event.stopPropagation(); editMember(${m.Id})" title="Edit" ${isSystemLocked() ? 'disabled style="opacity:0.4;cursor:not-allowed"' : ''}>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-            </button>
-            <button class="ml-btn-icon-sm ml-btn-print" onclick="event.stopPropagation(); printMemberFormById(${m.Id})" title="Print Application Form">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
-            </button>
-            <button class="ml-btn-icon-sm ml-btn-deduction" onclick="event.stopPropagation(); openIndividualDeduction(${m.Id}, '${escapeHtml(m.full_name)}', '${escapeHtml(m.af_no)}')" title="Individual Deduction" ${isSystemLocked() ? 'disabled style="opacity:0.4;cursor:not-allowed"' : ''}>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12H7"/><path d="M15 6l6 6-6 6"/><line x1="5" y1="12" x2="3" y2="12"/></svg>
-            </button>
-            ${_canManage ? `<button class="ml-btn-icon-sm ml-btn-delete" onclick="event.stopPropagation(); deleteMember(${m.Id})" title="Delete" ${isSystemLocked() ? 'disabled style="opacity:0.4;cursor:not-allowed"' : ''}>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-            </button>` : ''}
-            <button class="ml-btn-icon-sm ml-btn-deceased" onclick="event.stopPropagation(); processDeathCase(${m.Id})" title="Mark Deceased" ${isSystemLocked() ? 'disabled style="opacity:0.4;cursor:not-allowed"' : ''}>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
-            </button>
-          </div>
-        </td>
       </tr>
     `).join('');
   }
@@ -342,6 +349,372 @@ function renderMemberPagination(total, page, totalPages) {
   `;
 }
 
+// ===== HOVER ROW ACTION MENU =====
+const ML_MENU_ICONS = {
+  profile: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
+  edit: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>',
+  print: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>',
+  history: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>',
+  soa: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/></svg>',
+  deduction: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12H7"/><path d="M15 6l6 6-6 6"/><line x1="5" y1="12" x2="3" y2="12"/></svg>',
+  deceased: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>',
+  delete: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
+};
+
+function initMemberActionMenu() {
+  if (memberActionMenuEl) return;
+
+  const menu = document.createElement('div');
+  menu.id = 'mlRowActionMenu';
+  menu.className = 'ml-row-menu';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', 'Member actions');
+  document.body.appendChild(menu);
+  memberActionMenuEl = menu;
+
+  const cancelClose = () => {
+    if (memberActionMenuCloseTimer) {
+      clearTimeout(memberActionMenuCloseTimer);
+      memberActionMenuCloseTimer = null;
+    }
+  };
+
+  menu.addEventListener('mouseenter', cancelClose);
+  menu.addEventListener('mouseleave', scheduleMemberActionMenuClose);
+  menu.addEventListener('click', (e) => {
+    const item = e.target.closest('.ml-row-menu-item');
+    if (!item || item.disabled) return;
+    e.preventDefault();
+    e.stopPropagation();
+    handleMemberAction(item.dataset.action);
+  });
+
+  document.addEventListener('pointerover', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    if (memberActionMenuEl.contains(e.target)) {
+      cancelClose();
+      return;
+    }
+    const btn = e.target.closest('.ml-row-menu-btn');
+    if (btn) {
+      openMemberActionMenu(btn);
+      return;
+    }
+    if (memberActionMenuEl.classList.contains('show')) scheduleMemberActionMenuClose();
+  });
+
+  document.addEventListener('pointerout', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    const btn = e.target.closest('.ml-row-menu-btn');
+    if (!btn || btn !== memberActionMenuButton) return;
+    const next = e.relatedTarget;
+    if (next && (btn.contains(next) || memberActionMenuEl.contains(next))) return;
+    scheduleMemberActionMenuClose();
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!memberActionMenuEl.classList.contains('show')) return;
+    if (memberActionMenuEl.contains(e.target)) return;
+    closeMemberActionMenu();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !memberActionMenuEl.classList.contains('show')) return;
+    const btn = memberActionMenuButton;
+    closeMemberActionMenu();
+    if (btn) btn.focus();
+    e.preventDefault();
+  });
+
+  document.addEventListener('focusin', (e) => {
+    if (!memberActionMenuEl.classList.contains('show')) return;
+    if (memberActionMenuEl.contains(e.target) || e.target.closest('.ml-row-menu-btn')) return;
+    closeMemberActionMenu();
+  });
+
+  document.addEventListener('pointerdown', (e) => {
+    memberActionMenuPointerType = e.pointerType || 'mouse';
+    if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+      document.body.classList.add('ml-touch-device');
+    }
+  });
+
+  document.addEventListener('scroll', (e) => {
+    if (!memberActionMenuEl.classList.contains('show')) return;
+    if (memberActionMenuEl.contains(e.target)) return;
+    closeMemberActionMenu();
+  }, true);
+
+  window.addEventListener('resize', closeMemberActionMenu);
+}
+
+function scheduleMemberActionMenuClose() {
+  if (memberActionMenuCloseTimer) clearTimeout(memberActionMenuCloseTimer);
+  memberActionMenuCloseTimer = setTimeout(closeMemberActionMenu, 220);
+}
+
+function toggleMemberActionMenu(btn, event) {
+  if (!memberActionMenuEl || !btn) return;
+  const keyboardOpen = event && event.detail === 0;
+  const touchLike = !keyboardOpen && (memberActionMenuPointerType === 'touch' || memberActionMenuPointerType === 'pen' || window.matchMedia('(hover: none)').matches);
+  if (memberActionMenuButton === btn && memberActionMenuEl.classList.contains('show')) {
+    if (touchLike) {
+      closeMemberActionMenu();
+    } else if (keyboardOpen) {
+      const firstItem = memberActionMenuEl.querySelector('.ml-row-menu-item:not(:disabled)');
+      if (firstItem) firstItem.focus();
+    }
+    return;
+  }
+  openMemberActionMenu(btn);
+  if (keyboardOpen) {
+    const firstItem = memberActionMenuEl.querySelector('.ml-row-menu-item:not(:disabled)');
+    if (firstItem) setTimeout(() => firstItem.focus(), 0);
+  }
+}
+
+function openMemberActionMenu(btn) {
+  if (!memberActionMenuEl || !btn || !canShowMemberActionMenu()) return;
+  if (memberActionMenuCloseTimer) {
+    clearTimeout(memberActionMenuCloseTimer);
+    memberActionMenuCloseTimer = null;
+  }
+  if (memberActionMenuButton === btn && memberActionMenuEl.classList.contains('show')) return;
+
+  if (memberActionMenuButton) {
+    memberActionMenuButton.classList.remove('is-menu-open');
+    memberActionMenuButton.setAttribute('aria-expanded', 'false');
+  }
+
+  memberActionMenuButton = btn;
+  btn.classList.add('is-menu-open');
+  memberActionMenuEl.innerHTML = buildMemberActionMenuHtml();
+  memberActionMenuEl.style.visibility = 'hidden';
+  memberActionMenuEl.classList.add('show');
+
+  const rect = btn.getBoundingClientRect();
+  const gap = 6;
+  const margin = 8;
+  const menuWidth = memberActionMenuEl.offsetWidth;
+  const menuHeight = memberActionMenuEl.offsetHeight;
+  let left = rect.left;
+  let top = rect.bottom + gap;
+
+  if (left + menuWidth > window.innerWidth - margin) {
+    left = rect.right - menuWidth;
+  }
+  if (top + menuHeight > window.innerHeight - margin) {
+    top = rect.top - menuHeight - gap;
+  }
+
+  left = Math.max(margin, Math.min(left, window.innerWidth - menuWidth - margin));
+  top = Math.max(margin, Math.min(top, window.innerHeight - menuHeight - margin));
+
+  memberActionMenuEl.style.left = `${Math.round(left)}px`;
+  memberActionMenuEl.style.top = `${Math.round(top)}px`;
+  memberActionMenuEl.style.visibility = '';
+  btn.setAttribute('aria-expanded', 'true');
+}
+
+function closeMemberActionMenu() {
+  if (memberActionMenuCloseTimer) {
+    clearTimeout(memberActionMenuCloseTimer);
+    memberActionMenuCloseTimer = null;
+  }
+  if (!memberActionMenuEl) return;
+  memberActionMenuEl.classList.remove('show');
+  memberActionMenuEl.style.visibility = '';
+  if (memberActionMenuButton) {
+    memberActionMenuButton.classList.remove('is-menu-open');
+    memberActionMenuButton.setAttribute('aria-expanded', 'false');
+  }
+  memberActionMenuButton = null;
+  memberActionMenuEl.innerHTML = '';
+}
+
+function buildMemberActionMenuHtml() {
+  const canManage = canManageMemberRecords();
+  const canEdit = canEditMemberRecords();
+  const locked = isSystemLocked();
+  const item = (action, label, icon, opts = {}) => {
+    const classes = `ml-row-menu-item${opts.danger ? ' is-danger' : ''}`;
+    const disabled = opts.disabled ? ' disabled title="System is locked"' : '';
+    return `<button type="button" class="${classes}" role="menuitem" data-action="${action}"${disabled}>${icon}<span>${label}</span></button>`;
+  };
+
+  const parts = [
+    item('profile', 'View Profile', ML_MENU_ICONS.profile),
+  ];
+
+  if (canEdit) {
+    parts.push(item('edit', 'Edit Member', ML_MENU_ICONS.edit, { disabled: locked }));
+  }
+
+  parts.push(
+    item('print', 'Print Record', ML_MENU_ICONS.print),
+    item('history', 'Remittance History', ML_MENU_ICONS.history),
+    item('soa', 'Statement of Account (SOA)', ML_MENU_ICONS.soa)
+  );
+
+  if (canEdit) {
+    parts.push('<div class="ml-row-menu-divider" role="separator"></div>');
+    parts.push(item('deduction', 'Individual Deduction', ML_MENU_ICONS.deduction, { disabled: locked }));
+    parts.push(item('deceased', 'Mark as Deceased', ML_MENU_ICONS.deceased, { disabled: locked }));
+  }
+
+  if (canManage) {
+    parts.push('<div class="ml-row-menu-divider" role="separator"></div>');
+    parts.push(item('delete', 'Delete Member', ML_MENU_ICONS.delete, { danger: true, disabled: locked }));
+  }
+
+  return parts.join('');
+}
+
+function handleMemberAction(action) {
+  const btn = memberActionMenuButton;
+  if (!btn) return;
+  const memberId = Number(btn.dataset.memberId);
+  const member = memberListById.get(memberId) || {};
+  closeMemberActionMenu();
+  if (!Number.isFinite(memberId) || memberId <= 0) return;
+
+  switch (action) {
+    case 'profile':
+      viewMemberProfile(memberId);
+      break;
+    case 'edit':
+      if (canEditMemberRecords() && !isSystemLocked()) editMember(memberId);
+      break;
+    case 'print':
+      printMemberFormById(memberId);
+      break;
+    case 'history':
+      viewMemberRemittanceHistory(memberId);
+      break;
+    case 'soa':
+      viewSOAFromList(memberId);
+      break;
+    case 'deduction':
+      if (canEditMemberRecords() && !isSystemLocked()) openIndividualDeduction(memberId, member.full_name || '', member.af_no || '');
+      break;
+    case 'deceased':
+      if (canEditMemberRecords() && !isSystemLocked()) processDeathCase(memberId);
+      break;
+    case 'delete':
+      if (canManageMemberRecords()) deleteMember(memberId);
+      break;
+  }
+}
+
+function memberProfileField(label, value, wide = false) {
+  const fieldValue = value === undefined || value === null || value === '' ? '—' : value;
+  return `<div class="ml-profile-field${wide ? ' is-wide' : ''}"><span class="ml-profile-label">${escapeHtml(label)}</span><div class="ml-profile-value">${fieldValue}</div></div>`;
+}
+
+function memberProfileAge(birthDate) {
+  if (!birthDate) return null;
+  const d = new Date(String(birthDate).split('T')[0].split(' ')[0]);
+  if (isNaN(d.getTime())) return null;
+  const today = new Date();
+  let age = today.getFullYear() - d.getFullYear();
+  const monthDiff = today.getMonth() - d.getMonth();
+  if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < d.getDate())) age--;
+  return age >= 0 ? age : null;
+}
+
+async function viewMemberProfile(memberId) {
+  showLoading();
+  let result;
+  try {
+    result = await window.api.getMember(memberId);
+  } catch (err) {
+    hideLoading();
+    showToast(err.message || 'Failed to load member profile', 'error');
+    return;
+  }
+  hideLoading();
+  if (!result || !result.success || !result.data) {
+    showToast(result?.error || 'Member not found', 'error');
+    return;
+  }
+
+  const m = result.data;
+  const address = m.complete_address || m.address || [m.sitio, m.barangay_name, m.municipality_name, m.province_name].filter(Boolean).join(', ');
+  const initial = String(m.full_name || '?').trim().charAt(0).toUpperCase() || '?';
+  const memberAge = m.age != null ? m.age : memberProfileAge(m.birth_date);
+  const body = `
+    <div class="ml-readonly-modal">
+      <div class="ml-profile-head">
+        <div class="ml-profile-avatar">${escapeHtml(initial)}</div>
+        <div class="ml-profile-heading">
+          <h4>${escapeHtml(m.full_name || 'Unnamed Member')}</h4>
+          <div class="ml-profile-meta">
+            <span class="ml-profile-af">${escapeHtml(m.af_no || '—')}</span>
+            ${statusBadge(m.member_status || 'Active')}
+            ${renderMembershipTypeBadge(m.membership_status || 'Regular', m.honorary_years_completed || 0)}
+          </div>
+        </div>
+      </div>
+      <div class="ml-profile-grid">
+        ${memberProfileField('Birth Date', m.birth_date ? escapeHtml(formatDate(m.birth_date)) : '—')}
+        ${memberProfileField('Age', memberAge != null ? escapeHtml(String(memberAge)) : '—')}
+        ${memberProfileField('Gender', escapeHtml(m.gender || '—'))}
+        ${memberProfileField('Contact No.', escapeHtml(m.contact_no || '—'))}
+        ${memberProfileField('Occupation', escapeHtml(m.occupation || '—'))}
+        ${memberProfileField('Religion', escapeHtml(m.religion || '—'))}
+        ${memberProfileField('Barangay Coordinator', escapeHtml(m.BarangayCoordinator || '—'))}
+        ${memberProfileField('Sales Coordinator', escapeHtml(m.SalesCoordinator || '—'))}
+        ${memberProfileField('District / Branch', escapeHtml(m.district || m.BranchName || '—'))}
+        ${memberProfileField('Registration Date', m.registration_date ? escapeHtml(formatDate(m.registration_date)) : '—')}
+        ${memberProfileField('Membership Fee', formatCurrency(m.membership_fee))}
+        ${memberProfileField('MSC Balance', formatCurrency(m.computed_balance))}
+        ${memberProfileField('Complete Address', address ? escapeHtml(address).replace(/\n/g, '<br>') : '—', true)}
+      </div>
+    </div>`;
+  showModal('Member Profile', body, '<button class="btn btn-secondary" onclick="closeModal()">Close</button>');
+}
+
+async function viewMemberRemittanceHistory(memberId) {
+  const member = memberListById.get(Number(memberId)) || {};
+  showLoading();
+  let result;
+  try {
+    result = await window.api.getSOATransactions(memberId, { page: 1, pageSize: 50 });
+  } catch (err) {
+    hideLoading();
+    showToast(err.message || 'Failed to load remittance history', 'error');
+    return;
+  }
+  hideLoading();
+  if (!result || !result.success) {
+    showToast(result?.error || 'Failed to load remittance history', 'error');
+    return;
+  }
+
+  const rows = Array.isArray(result.data) ? result.data : [];
+  const total = Number(result.total) || 0;
+  const summary = `<div class="ml-history-summary"><span><strong>${total}</strong> completed remittance${total === 1 ? '' : 's'}</span>${total > rows.length ? `<span>Showing the latest ${rows.length}</span>` : ''}</div>`;
+  const table = rows.length ? `
+    <div class="ml-history-table-wrap">
+      <table class="ml-history-table">
+        <thead><tr><th>Date</th><th>Remittance No.</th><th class="is-num">MF</th><th class="is-num">MSC</th><th class="is-num">HDA</th><th class="is-num">Total</th></tr></thead>
+        <tbody>${rows.map(t => `
+          <tr>
+            <td>${t.effective_date ? escapeHtml(formatDate(t.effective_date)) : '—'}</td>
+            <td>${t.RemittanceNo ? escapeHtml(t.RemittanceNo) : '—'}</td>
+            <td class="is-num">${formatCurrency(t.mf_mk)}</td>
+            <td class="is-num">${formatCurrency(t.msc_savings)}</td>
+            <td class="is-num">${formatCurrency(t.hda_amount)}</td>
+            <td class="is-num"><strong>${formatCurrency(t.total)}</strong></td>
+          </tr>`).join('')}</tbody>
+      </table>
+    </div>` : '<div class="ml-history-empty">No completed remittances found for this member.</div>';
+
+  const body = `<div class="ml-readonly-modal">${summary}${table}</div>`;
+  const title = member.full_name ? `Remittance History — ${member.full_name}` : 'Remittance History';
+  showModal(title, body, '<button class="btn btn-secondary" onclick="closeModal()">Close</button>');
+}
+
 function performSearch() {
   const raw = document.getElementById('mlSearch').value;
   memberListState.search = raw.trim().replace(/\s+/g, ' ');
@@ -372,6 +745,10 @@ function selectMemberRow(row, id) {
 }
 
 function markSelectedDeceased() {
+  if (!canEditMemberRecords()) {
+    showToast('You do not have permission to process death cases', 'error');
+    return;
+  }
   if (!selectedMemberId) {
     showToast('Please click a member row first to select them', 'warning');
     return;
@@ -380,6 +757,10 @@ function markSelectedDeceased() {
 }
 
 async function deleteMember(id) {
+  if (!canManageMemberRecords()) {
+    showToast('You do not have permission to delete members', 'error');
+    return;
+  }
   if (isSystemLocked()) {
     showModal('System Locked', '<p>Data entry is currently disabled. The system is locked for monthly reconciliation.</p>',
       '<button class="btn btn-primary" onclick="closeModal()">OK</button>');
@@ -392,6 +773,10 @@ async function deleteMember(id) {
 }
 
 async function confirmDeleteMember(id) {
+  if (!canManageMemberRecords()) {
+    showToast('You do not have permission to delete members', 'error');
+    return;
+  }
   if (isSystemLocked()) {
     showModal('System Locked', '<p>Data entry is currently disabled. The system is locked for monthly reconciliation.</p>',
       '<button class="btn btn-primary" onclick="closeModal()">OK</button>');
@@ -414,6 +799,10 @@ async function confirmDeleteMember(id) {
 }
 
 async function processDeathCase(memberId) {
+  if (!canEditMemberRecords()) {
+    showToast('You do not have permission to process death cases', 'error');
+    return;
+  }
   showLoading();
   let member;
   try {
@@ -482,6 +871,10 @@ function updateDeathBenefitDisplay(regDateStr, memberStatus) {
 }
 
 async function confirmDeathCase(memberId) {
+  if (!canEditMemberRecords()) {
+    showToast('You do not have permission to process death cases', 'error');
+    return;
+  }
   if (isSystemLocked()) {
     showModal('System Locked', '<p>Data entry is currently disabled. The system is locked for monthly reconciliation.</p>',
       '<button class="btn btn-primary" onclick="closeModal()">OK</button>');
@@ -527,12 +920,12 @@ async function exportMemberListCSV() {
   hideLoading();
   if (!result.success) { showToast(result.error, 'error'); return; }
 
-  const headers = ['AFNo', 'FullName', 'BirthDate', 'Age', 'Gender', 'ContactNo', 'Address', 'District', 'MemberStatus', 'BarangayCoordinator', 'SalesCoordinator'];
+  const headers = ['AFNo', 'FullName', 'BirthDate', 'Age', 'Gender', 'ContactNo', 'Address', 'District', 'MemberStatus', 'BarangayCoordinator', 'Phone'];
   const csv = [headers.join(',')];
   result.data.forEach(m => {
     csv.push([m.af_no, m.full_name, m.birth_date, m.age, m.gender,
       m.contact_no, m.address, m.district, m.member_status,
-      m.BarangayCoordinator, m.SalesCoordinator].map(csvCell).join(','));
+      m.BarangayCoordinator, m.contact_no].map(csvCell).join(','));
   });
   const blob = new Blob([csv.join('\n')], { type: 'text/csv' });
   const url = URL.createObjectURL(blob);
@@ -551,6 +944,10 @@ function viewSOAFromList(memberId) {
 }
 
 function openBulkDeduction() {
+  if (!canManageMemberRecords()) {
+    showToast('You do not have permission to process deductions', 'error');
+    return;
+  }
   const now = new Date();
   const defaultMonth = fmtLocalMonth(now);
   showModal('Bulk Damayan Deduction',
@@ -608,6 +1005,10 @@ async function updateBulkPreview() {
 }
 
 async function confirmBulkDeduction() {
+  if (!canManageMemberRecords()) {
+    showToast('You do not have permission to process deductions', 'error');
+    return;
+  }
   if (isSystemLocked()) { showToast('System is locked. Changes cannot be made.', 'error'); return; }
   const user = getCurrentUser();
   const qty = parseInt(document.getElementById('bdQuantity').value) || 1;
@@ -633,6 +1034,10 @@ async function confirmBulkDeduction() {
 // ===== HDA DEDUCTION FUNCTIONS =====
 
 function openHDADeduction() {
+  if (!canManageMemberRecords()) {
+    showToast('You do not have permission to process deductions', 'error');
+    return;
+  }
   const selectedRows = document.querySelectorAll('#mlBody tr.selected');
   const selectedCount = selectedRows.length;
   showModal('HDA Deduction',
@@ -660,6 +1065,10 @@ function openHDADeduction() {
 }
 
 async function confirmHDADeduction() {
+  if (!canManageMemberRecords()) {
+    showToast('You do not have permission to process deductions', 'error');
+    return;
+  }
   if (isSystemLocked()) { showToast('System is locked. Changes cannot be made.', 'error'); return; }
   const user = getCurrentUser();
   const amount = parseFloat(document.getElementById('hdaAmount').value) || 0;
@@ -695,6 +1104,10 @@ async function confirmHDADeduction() {
 // ===== INDIVIDUAL DEDUCTION FUNCTIONS =====
 
 function openIndividualDeduction(memberId, memberName, memberAfNo) {
+  if (!canEditMemberRecords()) {
+    showToast('You do not have permission to apply deductions', 'error');
+    return;
+  }
   showModal('Individual Deduction',
     `<div class="form-grid">
       <div class="form-group"><label>Member</label><input type="text" value="${escapeHtml(memberName)} (${escapeHtml(memberAfNo)})" readonly></div>
@@ -708,6 +1121,10 @@ function openIndividualDeduction(memberId, memberName, memberAfNo) {
 }
 
 async function confirmIndividualDeduction(memberId) {
+  if (!canEditMemberRecords()) {
+    showToast('You do not have permission to apply deductions', 'error');
+    return;
+  }
   if (isSystemLocked()) { showToast('System is locked. Changes cannot be made.', 'error'); return; }
   const user = getCurrentUser();
   const amount = parseFloat(document.getElementById('indDedAmount').value) || 0;

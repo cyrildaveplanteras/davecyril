@@ -197,7 +197,8 @@ async function autoAddMemberToSlip(memberId) {
   }
   const m = result.data;
   const cfg = await getCommissionConfig();
-  const mf = parseFloat(m.membership_fee) || 0;
+  const mfLocked = !!m.mf_locked && Number(m.mf_locked_amount) > 0;
+  const mf = mfLocked ? Number(m.mf_locked_amount) : (parseFloat(m.membership_fee) || 0);
   const msc = MSC_MINIMUM;
   // Registration remittance: the member's membership fee (MF) qualifies for the
   // Sales Coordinator commission (two-tier: ₱120 for MF=350, ₱100 for MF=250),
@@ -215,6 +216,8 @@ async function autoAddMemberToSlip(memberId) {
     membershipStatus: m.membership_status || '',
     honoraryYears: m.honorary_years_completed || 0,
     paymentPurpose,
+    mfLocked,
+    mfLockedAmount: mfLocked ? Number(m.mf_locked_amount) : null,
     MF: mf,
     MSC: msc,
     Savings: 0,
@@ -394,6 +397,8 @@ function clearRow(index) {
   d.MemberName = '';
   d.SalesCoordinator = '';
   d.paymentPurpose = 'mf';
+  d.mfLocked = false;
+  d.mfLockedAmount = null;
   d.MF = defaultMF;
   d.MSC = 0;
   d.Savings = 0;
@@ -413,7 +418,7 @@ async function selectMemberForRow(index) {
   }
 
   const options = members.map(m =>
-    `<option value="${m.Id}" data-afno="${escapeHtml(m.af_no)}" data-name="${escapeHtml(m.full_name)}" data-sc="${escapeHtml(m.SalesCoordinator || '')}" data-hy="${m.honorary_years_completed || 0}" data-ms="${escapeHtml(m.membership_status || 'Regular')}">${escapeHtml(m.af_no)} - ${escapeHtml(m.full_name)} (${escapeHtml(m.membership_status || 'Regular')})</option>`
+    `<option value="${m.Id}" data-afno="${escapeHtml(m.af_no)}" data-name="${escapeHtml(m.full_name)}" data-sc="${escapeHtml(m.SalesCoordinator || '')}" data-hy="${m.honorary_years_completed || 0}" data-ms="${escapeHtml(m.membership_status || 'Regular')}" data-mflock="${m.mf_locked ? '1' : '0'}" data-mfamount="${m.mf_locked && Number(m.mf_locked_amount) > 0 ? Number(m.mf_locked_amount) : ''}">${escapeHtml(m.af_no)} - ${escapeHtml(m.full_name)} (${escapeHtml(m.membership_status || 'Regular')})</option>`
   ).join('');
 
   showModal('Select Member',
@@ -460,6 +465,8 @@ async function assignMemberToRow(index) {
   d.SalesCoordinator = sc;
   d.membershipStatus = opt.dataset.ms || 'Regular';
   d.honoraryYears = parseInt(opt.dataset.hy) || 0;
+  d.mfLocked = opt.dataset.mflock === '1';
+  d.mfLockedAmount = d.mfLocked ? (parseFloat(opt.dataset.mfamount) || 0) : null;
   await updateRowPurpose(index);
   renderRemittanceDetails();
 }
@@ -470,6 +477,7 @@ async function updateRowPurpose(index) {
   const mfDefault = RULES.RULES.MF_DEFAULT;
   const mfAlt = RULES.RULES.MF_ALT;
   const hdaAmt = RULES.RULES.HDA_AMOUNT;
+  const lockedMF = d.mfLocked ? (Number(d.mfLockedAmount) || 0) : 0;
   if (d.paymentPurpose === 'msc') {
     if (!d.MSC || d.MSC < mscMin) d.MSC = mscMin;
     d.MF = 0;
@@ -477,10 +485,12 @@ async function updateRowPurpose(index) {
   } else if (d.paymentPurpose === 'mf') {
     d.MSC = 0;
     d.HDA = 0;
-    if (!d.MF || d.MF < mfDefault) d.MF = mfAlt;
+    if (lockedMF > 0) d.MF = lockedMF;
+    else if (!d.MF || d.MF < mfDefault) d.MF = mfAlt;
   } else if (d.paymentPurpose === 'both') {
     d.HDA = 0;
-    if (!d.MF || d.MF < mfDefault) d.MF = mfAlt;
+    if (lockedMF > 0) d.MF = lockedMF;
+    else if (!d.MF || d.MF < mfDefault) d.MF = mfAlt;
     if (!d.MSC || d.MSC < mscMin) d.MSC = mscMin;
   } else if (d.paymentPurpose === 'hda') {
     d.MF = 0;
@@ -519,12 +529,17 @@ function renderRemittanceDetails() {
   } else {
     tbody.innerHTML = remittanceDetails.map((d, i) => {
       const hasMember = !!(d.memberId || d.AFNo);
+      const mfLocked = !!d.mfLocked && Number(d.mfLockedAmount) > 0;
+      const mfLockTitle = mfLocked
+        ? `MF locked at ₱${Number(d.mfLockedAmount).toFixed(2)} after the 1st renewal`
+        : '';
+      const honoraryShown = honoraryDisplayYears(d.honoraryYears);
       return `<tr>
         <td style="text-align:center;font-weight:600;color:var(--text-secondary)">${i + 1}</td>
         <td>${hasMember ? escapeHtml(d.AFNo) : '<span style="color:var(--text-light)">—</span>'}</td>
         <td>
           ${hasMember
-            ? `<div style="display:flex;align-items:center;gap:6px"><span style="font-weight:600">${escapeHtml(d.MemberName)}</span>${d.membershipStatus === 'Honorary' ? `<span style="background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.2);border-radius:4px;padding:1px 6px;font-size:10px;font-weight:600;color:#D97706;white-space:nowrap">${d.honoraryYears}/10</span>` : ''}</div>`
+            ? `<div style="display:flex;align-items:center;gap:6px"><span style="font-weight:600">${escapeHtml(d.MemberName)}</span>${d.membershipStatus === 'Honorary' ? `<span title="Honorary progress: ${honoraryShown} of 10. Waiting for the next renewal." style="background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.2);border-radius:4px;padding:1px 6px;font-size:10px;font-weight:600;color:#D97706;white-space:nowrap">${honoraryShown}/10</span>` : ''}</div>`
             : `<button class="btn btn-primary btn-sm" onclick="selectMemberForRow(${i})" style="font-size:11px;padding:4px 10px">Select Member</button>`
           }
         </td>
@@ -542,13 +557,15 @@ function renderRemittanceDetails() {
         <td>
           <div style="display:flex;align-items:center;gap:3px;opacity:${d.paymentPurpose === 'msc' || d.paymentPurpose === 'hda' ? '0.4' : '1'}">
             <span style="font-size:13px;font-weight:700;color:var(--text-secondary)">₱</span>
-            <select ${d.paymentPurpose === 'msc' || d.paymentPurpose === 'hda' ? 'disabled' : ''}
+            <select ${(d.paymentPurpose === 'msc' || d.paymentPurpose === 'hda' || mfLocked) ? 'disabled' : ''}
+              title="${mfLockTitle}"
               onchange="remittanceDetails[${i}].MF=parseFloat(this.value);recalcRow(${d.rowId},'MF',this.value)"
-              style="flex:1;min-width:0;padding:4px 4px;font-size:12px;font-weight:600;border:1.5px solid var(--border);border-radius:6px;outline:none;cursor:pointer;background:var(--bg-card);color:var(--text-primary)">
+              style="flex:1;min-width:0;padding:4px 4px;font-size:12px;font-weight:600;border:1.5px solid var(--border);border-radius:6px;outline:none;cursor:${mfLocked ? 'not-allowed' : 'pointer'};background:var(--bg-card);color:var(--text-primary)">
               ${![250, 350].some(v => Math.abs(d.MF - v) < 0.01) && d.memberId ? `<option value="${d.MF}" selected>${d.MF}</option>` : ''}
               <option value="250" ${Math.abs(d.MF - 250) < 0.01 ? 'selected' : ''}>250</option>
               <option value="350" ${Math.abs(d.MF - 350) < 0.01 ? 'selected' : ''}>350</option>
             </select>
+            ${mfLocked ? `<span title="${mfLockTitle}" style="font-size:11px;line-height:1">🔒</span>` : ''}
           </div>
         </td>
         <td>

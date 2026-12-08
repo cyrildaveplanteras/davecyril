@@ -1,145 +1,148 @@
-const db = require('D:/damayan-electron/damayan-electron/damayan-electron - Copy/damayan-electron/GoldenHopeApp/goldenhope-electron/src/js/database');
+/*
+ * Read-only audit of membership renewal dates.
+ *
+ * Historical note: this file used to rewrite renewal_date with hardcoded years
+ * (2025 registrants -> +2 years, fallback/cap 2027-01-01). Both were removed:
+ * they silently truncated members with multiple genuine renewals and produced
+ * the wrong first-term date for backdated 2026 registrations.
+ *
+ * The rule is now derived from the data, not from a hardcoded year:
+ *   - first term  = registration anniversary in registration_year + 1
+ *   - each extra genuine renewal adds one year
+ *
+ * Evidence of a genuine renewal is a renewal_success notification or a
+ * qualifying MF payment (MF 250/350 in a completed slip, remittance Id >= 11).
+ * For 2026 registrations the first signal is the registration fee (backdated
+ * records), so it does not extend the term; this matches
+ * scripts/fix-2026-renewal-dates.js.
+ *
+ * This script makes NO changes. Run scripts/fix-2026-renewal-dates.js --apply
+ * to repair the verified 2026 first-term rows.
+ *
+ * Usage:
+ *   node scripts/fix-renewal-dates.js
+ */
+const db = require('../src/js/database');
 
-function addYear(dateStr, years = 1) {
-  const [y, m, d] = String(dateStr).slice(0, 10).split('-').map(Number);
-  return new Date(Date.UTC(y + years, m - 1, d));
+function daysInMonth(year, month) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
 }
 
-function toYmd(date) {
-  return date.toISOString().slice(0, 10);
+function parseYmd(value) {
+  if (!value) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value));
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1) return null;
+  if (day > daysInMonth(year, month)) return null;
+  return { year, month, day };
 }
 
 async function main() {
   const pool = db.getPool();
-  const dryRun = process.argv.includes('--dry-run');
-
-  // REAL renewal payers only:
-  //   - members the app actually processed a renewal for (renewal_success notification), OR
-  //   - members who paid MF = 250 in a real (varied) remittance slip (remId >= 11).
-  // The July/early-Aug bulk remittances (remId < 11) are uniform auto-filled rows (MF=250, MSC=300
-  // on every row) and do NOT count as genuine MF payments. MF = 350 does not count either.
-  const [payerRows] = await pool.execute(
-    `SELECT DISTINCT n.member_id FROM notifications n
-     WHERE n.type = 'renewal_success'
-     UNION
-     SELECT DISTINCT rd.MemberId FROM remittance_details rd
-     JOIN remittances r ON r.Id = rd.RemittanceId
-     WHERE rd.MF = 250 AND r.Status = 'Completed' AND r.Id >= 11`
-  );
-  const payerSet = new Set(payerRows.map((p) => p.MemberId ?? p.member_id));
 
   const [members] = await pool.execute(
-    `SELECT Id, af_no, full_name, registration_date, renewal_date, last_renewed_date, member_status, membership_status
-     FROM members`
+    `SELECT m."Id", m.af_no, m.full_name, m.registration_date, m.renewal_date,
+            m.last_renewed_date,
+            (SELECT COUNT(*) FROM notifications n
+              WHERE n.member_id = m."Id" AND n.type = 'renewal_success') AS renewal_notifications,
+            (SELECT COUNT(*) FROM remittance_details rd
+              JOIN remittances r ON r."Id" = rd."RemittanceId"
+              WHERE rd."MemberId" = m."Id"
+                AND rd."MF" IN (250, 350)
+                AND r."Status" = 'Completed'
+                AND r."Id" >= 11) AS qualifying_mf_payments
+       FROM members m
+      WHERE m.registration_date IS NOT NULL
+      ORDER BY m."Id"`
   );
 
-  const plan = [];
+  const distribution = new Map();
+  const mismatches = [];
+  const underCovered = [];
+  const overCovered = [];
   const anomalies = [];
-  let payerCount = 0;
-  let nonPayerCount = 0;
 
   for (const m of members) {
-    const isPayer = payerSet.has(m.Id);
-    const suspiciousReg = m.registration_date && (m.registration_date.slice(0, 4) < '2000' || m.registration_date.slice(0, 4) > '2026');
-
-    let renewal = null;
-    let lastPayDate = null;
-
-    if (isPayer) {
-      payerCount++;
-      if (suspiciousReg) {
-        // Corrupt registration year (e.g. m405's 0025-10-20): keep the existing renewal as-is.
-        renewal = m.renewal_date;
-      } else {
-        // Payers renewed in 2026: registration (2025) + 2 years = 2027, capped at 2027.
-        renewal = m.registration_date ? toYmd(addYear(m.registration_date, 2)) : m.renewal_date;
-        if (!renewal) renewal = '2027-01-01';
-        if (renewal.slice(0, 4) > '2027') renewal = '2027-01-01';
-      }
-      // last_renewed = the qualifying MF=250 payment date from a real slip (remId >= 11),
-      // else the renewal_success notification date, else keep existing.
-      const [paidRows] = await pool.execute(
-        `SELECT r.DateDeposit, r.Id FROM remittance_details rd
-         JOIN remittances r ON r.Id = rd.RemittanceId
-         WHERE rd.MemberId = ? AND rd.MF = 250 AND r.Status = 'Completed' AND r.Id >= 11
-         ORDER BY r.DateDeposit DESC LIMIT 1`,
-        [m.Id]
-      );
-      if (paidRows.length > 0) {
-        lastPayDate = paidRows[0].DateDeposit.slice(0, 10);
-      } else {
-        const [nt] = await pool.execute(
-          `SELECT DATE(created_at) as d FROM notifications
-           WHERE member_id = ? AND type = 'renewal_success' ORDER BY created_at DESC LIMIT 1`,
-          [m.Id]
-        );
-        if (nt.length > 0) lastPayDate = nt[0].d ? String(nt[0].d).slice(0, 10) : m.last_renewed_date;
-        else lastPayDate = m.last_renewed_date;
-      }
-    } else {
-      nonPayerCount++;
-      if (suspiciousReg) {
-        // Corrupt registration year: keep the existing renewal as-is.
-        renewal = m.renewal_date;
-      } else {
-        // No real MF payment: renewal stays at registration + 1 year (2026 baseline).
-        renewal = m.registration_date ? toYmd(addYear(m.registration_date)) : m.renewal_date;
-        if (renewal && renewal.slice(0, 4) > '2026') renewal = toYmd(addYear(m.registration_date));
-      }
-      lastPayDate = null;
+    const reg = parseYmd(m.registration_date);
+    const ren = parseYmd(m.renewal_date);
+    if (!reg || !ren) {
+      anomalies.push(`#${m.Id} ${m.af_no}: invalid dates reg=${m.registration_date} renewal=${m.renewal_date}`);
+      continue;
     }
 
-    const target = { id: m.Id, af_no: m.af_no, full_name: m.full_name, old: m.renewal_date, new: renewal, lastPayDate, status: m.member_status };
-    if (m.renewal_date !== renewal || String(m.last_renewed_date || '') !== String(lastPayDate || '')) {
-      plan.push(target);
+    const events = Math.max(
+      Number(m.renewal_notifications) || 0,
+      Number(m.qualifying_mf_payments) || 0
+    );
+    const key = `${reg.year}->${ren.year} (signals ${events})`;
+    distribution.set(key, (distribution.get(key) || 0) + 1);
+
+    if (ren.year < reg.year) {
+      anomalies.push(`#${m.Id} ${m.af_no}: renewal ${m.renewal_date} is before registration ${m.registration_date}`);
+      continue;
     }
 
-    if (m.registration_date && m.registration_date.slice(0, 4) < '2000') {
-      anomalies.push(`#${m.Id} ${m.af_no}: suspicious registration year ${m.registration_date}`);
-    }
-    if (m.registration_date && m.registration_date.slice(0, 4) >= '2027') {
-      anomalies.push(`#${m.Id} ${m.af_no}: registration in future ${m.registration_date}`);
-    }
-  }
+    const baseYear = reg.year + 1;
+    const currentYear = ren.year;
 
-  console.log(`Total members processed: ${members.length} (${payerCount} with qualifying payments, ${nonPayerCount} without)`);
-  console.log(`Will update: ${plan.length}`);
-  console.log(`Anomalies flagged: ${anomalies.length}`);
-  console.log('\n===== SAMPLE CHANGES (first 30) =====');
-  for (const t of plan.slice(0, 30)) {
-    console.log(`#${t.id} ${t.af_no} ${t.full_name} | ${t.old} -> ${t.new} (lastPaid ${t.lastPayDate}) [${t.status}]`);
-  }
-
-  if (anomalies.length) {
-    console.log('\n===== DATA ANOMALIES (not auto-fixed) =====');
-    anomalies.forEach(a => console.log('  ' + a));
-  }
-
-  if (!dryRun && plan.length) {
-    console.log('\n===== APPLYING UPDATES =====');
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      for (const t of plan) {
-        await conn.execute(
-          'UPDATE members SET renewal_date = ?, last_renewed_date = ? WHERE Id = ?',
-          [t.new, t.lastPayDate, t.id]
+    if (reg.year === 2026) {
+      const expectedYear = baseYear + Math.max(0, events - 1);
+      if (currentYear !== expectedYear) {
+        mismatches.push(
+          `#${m.Id} ${m.af_no} ${m.full_name} | reg ${str(m.registration_date)} | ` +
+          `renewal ${str(m.renewal_date)} | expected ${expectedYear}-MM-DD | signals ${events}`
         );
       }
-      await conn.commit();
-      console.log(`Committed ${plan.length} updates.`);
-    } catch (e) {
-      await conn.rollback();
-      throw e;
-    } finally {
-      conn.release();
+    } else if (reg.year < 2026) {
+      // At most one signal may be the registration fee for these cohorts, so a
+      // single signal is either the first term or one renewal. Flag only clear
+      // inconsistencies; two signals cannot leave the term at the first year.
+      if (events >= 2 && currentYear <= baseYear) {
+        underCovered.push(
+          `#${m.Id} ${m.af_no} ${m.full_name} | reg ${str(m.registration_date)} | ` +
+          `renewal ${str(m.renewal_date)} | signals ${events} | possible old 2027 cap`
+        );
+      } else if (events <= 1 && currentYear >= baseYear + 2) {
+        overCovered.push(
+          `#${m.Id} ${m.af_no} ${m.full_name} | reg ${str(m.registration_date)} | ` +
+          `renewal ${str(m.renewal_date)} | signals ${events} | coverage exceeds evidence`
+        );
+      }
     }
-  } else {
-    console.log('\n(dry run - no changes made. Re-run without --dry-run to apply.)');
   }
 
+  console.log('===== RENEWAL YEAR DISTRIBUTION =====');
+  [...distribution.entries()]
+    .sort()
+    .forEach(([key, count]) => console.log(`${key}: ${count}`));
+
+  console.log(`\nMembers checked: ${members.length}`);
+  console.log(`2026 first-term mismatches: ${mismatches.length}`);
+  console.log(`Under-covered (pre-2026, possible cap damage): ${underCovered.length}`);
+  console.log(`Over-covered (pre-2026, weak payment evidence): ${overCovered.length}`);
+  console.log(`Anomalies: ${anomalies.length}`);
+
+  printSection('2026 FIRST-TERM MISMATCHES (fix with fix-2026-renewal-dates.js)', mismatches);
+  printSection('UNDER-COVERED - REVIEW ONLY', underCovered);
+  printSection('OVER-COVERED - REVIEW ONLY', overCovered);
+  printSection('DATA ANOMALIES - REVIEW ONLY', anomalies);
+
+  console.log('\n(Read-only audit - no changes were made.)');
   await pool.end();
   process.exit(0);
 }
 
-main().catch(e => { console.error('ERROR:', e.message); process.exit(1); });
+function str(value) {
+  return value ? String(value).slice(0, 10) : 'NULL';
+}
+
+function printSection(title, rows) {
+  if (!rows.length) return;
+  console.log(`\n===== ${title} =====`);
+  rows.forEach((row) => console.log(row));
+}
+
+main().catch((e) => { console.error('ERROR:', e.message); process.exit(1); });

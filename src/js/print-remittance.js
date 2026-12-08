@@ -24,12 +24,13 @@ function generateRemittanceSlipHTML(data) {
     const com = parseFloat(d.COM) || 0;
     const net = parseFloat(d.NetDeposit) || 0;
     const rowNum = i + 1;
+    const honoraryYears = honoraryDisplayYears(d.honoraryYears);
     const honoraryBadge = d.membershipStatus === 'Honorary'
-      ? ` <span style="display:inline-block;background:#FEF3C7;border:1px solid #FDE68A;border-radius:3px;padding:0 5px;font-size:12pt;font-weight:600;color:#D97706;vertical-align:middle">${parseInt(d.honoraryYears) || 0}/10</span>`
+      ? ` <span style="display:inline-block;background:#FEF3C7;border:1px solid #FDE68A;border-radius:3px;padding:0 5px;font-size:12pt;font-weight:600;color:#D97706;vertical-align:middle">${honoraryYears}/10</span>`
       : '';
     return `<tr>
       <td style="text-align:center">${escapeHtml(afNo)}</td>
-      <td style="padding-left:8px">${escapeHtml(name)}${honoraryBadge}</td>
+      <td class="name-cell" style="padding-left:8px">${escapeHtml(name)}${honoraryBadge}</td>
       <td style="padding-left:8px">${escapeHtml(sc)}</td>
       <td class="amt">${mf.toFixed(2)}</td>
       <td class="amt">${msc.toFixed(2)}</td>
@@ -219,6 +220,11 @@ function generateRemittanceSlipHTML(data) {
     font-size: 12pt;
     vertical-align: middle;
     overflow-wrap: break-word;
+    word-wrap: break-word;
+  }
+  tbody td.name-cell {
+    white-space: normal;
+    overflow-wrap: anywhere;
     word-wrap: break-word;
   }
   td.amt {

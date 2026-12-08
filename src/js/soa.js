@@ -1,7 +1,11 @@
 ﻿let currentSOAMember = null;
 let currentSOADeathStats = null;
+let currentSOADeathDeductions = [];
+let soaDeathBreakdownState = { year: new Date().getFullYear(), months: [], years: [] };
 let soaTransactionState = { page: 1, pageSize: 25, search: '', sortBy: 'effective_date', sortDir: 'DESC' };
 let soaMemberId = null;
+
+const SOA_MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
 function soaSearchHandler() {
   soaTransactionState.search = document.getElementById('soaSearchInput').value.trim();
@@ -146,6 +150,43 @@ function renderSOA(memberId) {
           </div>
         </div>
 
+        <div class="soa-dd-card card mt-4">
+          <div class="card-header soa-dd-header">
+            <div>
+              <h3>Monthly Death Deduction Breakdown</h3>
+              <p class="soa-dd-subtitle">Recorded death deductions applied to this member's account.</p>
+            </div>
+            <div class="soa-dd-year-control">
+              <label for="soaDeathYear">Year</label>
+              <select id="soaDeathYear" onchange="changeSOADeathYear()"></select>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="soa-dd-table-wrap">
+              <table class="soa-dd-table">
+                <thead>
+                  <tr>
+                    <th>Month</th>
+                    <th class="text-right">No. of Deaths</th>
+                    <th class="text-right">Total Amount Deduction</th>
+                  </tr>
+                </thead>
+                <tbody id="soaDeathBreakdownBody">
+                  <tr><td colspan="3" class="text-center" style="padding:24px;color:var(--text-light)"><div class="spinner" style="margin:0 auto"></div></td></tr>
+                </tbody>
+                <tfoot>
+                  <tr class="soa-dd-total-row">
+                    <td>TOTAL</td>
+                    <td class="text-right" id="soaDeathBreakdownTotalDeaths">0</td>
+                    <td class="text-right" id="soaDeathBreakdownTotalAmount">₱0.00</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+            <p class="soa-dd-note">Monthly deduction is based on the member's actual recorded death deductions (₱5.00 per death). Bulk and individual deductions reflect their recorded amounts.</p>
+          </div>
+        </div>
+
         <div class="soa-footer-text">
           <p>This Statement of Account is system-generated.</p>
           <p>No signature is required.</p>
@@ -201,6 +242,18 @@ async function loadSOAData(memberId) {
 
   currentSOAMember = result.member;
   currentSOADeathStats = result.deathStats;
+
+  // Fetch death deductions for this member
+  window.api.getSOADeathDeductions(memberId).then(dedResult => {
+    if (dedResult && dedResult.success) {
+      currentSOADeathDeductions = dedResult.data;
+    } else {
+      currentSOADeathDeductions = [];
+    }
+  }).catch(() => {
+    currentSOADeathDeductions = [];
+  });
+
   updateDeathStats(result.deathStats);
 
   fillMemberInfo(result.member);
@@ -250,6 +303,79 @@ async function loadSOAData(memberId) {
   content.style.display = 'block';
 
   loadSOATransactions();
+  loadSOADeathBreakdown(memberId);
+}
+
+async function loadSOADeathBreakdown(memberId) {
+  const tbody = document.getElementById('soaDeathBreakdownBody');
+  if (!tbody) return;
+  tbody.innerHTML = '<tr><td colspan="3" class="text-center" style="padding:24px;color:var(--text-light)"><div class="spinner" style="margin:0 auto"></div></td></tr>';
+
+  let result = null;
+  try {
+    result = await window.api.getSOADeathDeductionMonthly(memberId, soaDeathBreakdownState.year);
+  } catch (_) {
+    result = null;
+  }
+
+  if (!document.body.contains(tbody)) return;
+
+  if (!result || !result.success) {
+    tbody.innerHTML = '<tr><td colspan="3" class="text-center" style="padding:24px;color:var(--danger)">Unable to load death deduction breakdown</td></tr>';
+    return;
+  }
+
+  soaDeathBreakdownState.year = result.year;
+  soaDeathBreakdownState.months = result.months || [];
+  soaDeathBreakdownState.years = result.years || [result.year];
+  renderSOADeathYearOptions();
+  renderSOADeathBreakdown();
+}
+
+function changeSOADeathYear() {
+  const sel = document.getElementById('soaDeathYear');
+  if (!sel) return;
+  const year = parseInt(sel.value, 10);
+  if (!Number.isInteger(year)) return;
+  soaDeathBreakdownState.year = year;
+  const memberId = soaMemberId || (currentSOAMember ? currentSOAMember.Id : null);
+  if (memberId != null) loadSOADeathBreakdown(memberId);
+}
+
+function renderSOADeathYearOptions() {
+  const sel = document.getElementById('soaDeathYear');
+  if (!sel) return;
+  const years = soaDeathBreakdownState.years.length ? soaDeathBreakdownState.years : [soaDeathBreakdownState.year];
+  sel.innerHTML = years.map(y => `<option value="${y}"${y === soaDeathBreakdownState.year ? ' selected' : ''}>${y}</option>`).join('');
+}
+
+function buildSOADeathBreakdownRows(months) {
+  const byMonth = {};
+  (months || []).forEach(m => { byMonth[parseInt(m.month, 10)] = m; });
+  let totalDeaths = 0;
+  let totalAmount = 0;
+  const rows = SOA_MONTH_NAMES.map((name, idx) => {
+    const rec = byMonth[idx + 1] || {};
+    const deaths = parseInt(rec.deaths, 10) || 0;
+    const amount = parseFloat(rec.amount) || 0;
+    totalDeaths += deaths;
+    totalAmount += amount;
+    return `<tr class="${deaths === 0 ? 'soa-dd-zero' : ''}">
+      <td>${name}</td>
+      <td class="text-right soa-dd-count">${deaths}</td>
+      <td class="text-right soa-dd-amount">${formatCurrency(amount)}</td>
+    </tr>`;
+  }).join('');
+  return { rows, totalDeaths, totalAmount };
+}
+
+function renderSOADeathBreakdown() {
+  const tbody = document.getElementById('soaDeathBreakdownBody');
+  if (!tbody) return;
+  const { rows, totalDeaths, totalAmount } = buildSOADeathBreakdownRows(soaDeathBreakdownState.months);
+  tbody.innerHTML = rows;
+  setText('soaDeathBreakdownTotalDeaths', totalDeaths);
+  setText('soaDeathBreakdownTotalAmount', formatCurrency(totalAmount));
 }
 
 function fillMemberInfo(m) {
@@ -257,7 +383,7 @@ function fillMemberInfo(m) {
   setText('soaSCNo', m.af_no || '-');
   setText('soaAge', m.age || '-');
   setText('soaGender', m.gender || '-');
-  setText('soaAddress', m.address || '-');
+  setText('soaAddress', m.complete_address || m.address || '-');
   setText('soaRep', m.family_rep_name || '-');
   setText('soaContact', m.contact_no || '-');
   setText('soaDateReg', m.registration_date ? formatDate(m.registration_date) : '-');
@@ -323,6 +449,7 @@ async function loadSOATransactions() {
     tableWrapper.style.display = 'block';
     let rows = result.data;
 
+    // Sort remittance rows if needed
     if (soaTransactionState.sortBy) {
       const dir = soaTransactionState.sortDir === 'ASC' ? 1 : -1;
       rows.sort((a, b) => {
@@ -336,7 +463,8 @@ async function loadSOATransactions() {
       });
     }
 
-    tbody.innerHTML = rows.map(t => `
+    // Build remittance rows
+    const remittanceRows = rows.map(t => `
       <tr>
         <td><strong>${escapeHtml(t.xf_no || '')}</strong></td>
         <td>${t.effective_date ? formatDate(t.effective_date) : '-'}</td>
@@ -348,6 +476,27 @@ async function loadSOATransactions() {
         <td class="soa-remarks">${t.RemittanceNo ? escapeHtml(t.RemittanceNo) : '-'}</td>
       </tr>
     `).join('');
+
+    // Add death deduction rows after remittance rows (only on first page to avoid duplication across pagination)
+    const showDeathRows = soaTransactionState.page === 1;
+    const deathRows = showDeathRows ? (currentSOADeathDeductions || []).map(dd => {
+      const deathDate = dd.DateOfDeath ? formatDate(new Date(dd.DateOfDeath)) : (dd.DeductedAt ? new Date(dd.DeductedAt).toISOString().split('T')[0] : '-');
+      const cause = dd.CauseOfDeath || 'Death Benefit';
+      return `
+        <tr>
+          <td></td>
+          <td>${deathDate}</td>
+          <td class="text-right">-</td>
+          <td class="text-right">-</td>
+          <td class="text-right">-</td>
+          <td class="text-right"><strong>${formatCurrency(dd.Amount)}</strong></td>
+          <td>Death Deduction</td>
+          <td class="soa-remarks">${escapeHtml(cause)}</td>
+        </tr>
+      `;
+    }).join('') : '';
+
+    tbody.innerHTML = remittanceRows + deathRows;
   }
 
   renderSOAPagination(result.total, result.page, result.totalPages);
@@ -422,8 +571,19 @@ async function printStatement() {
   const status = member.member_status || 'Active';
 
   const result = await window.api.getSOATransactions(member.Id, { page: 1, pageSize: 500 });
-  const rows = result.success && result.data && result.data.length > 0
-    ? result.data.map(t => `
+
+  let ddBreakdown = null;
+  try {
+    const ddResult = await window.api.getSOADeathDeductionMonthly(member.Id, soaDeathBreakdownState.year);
+    if (ddResult && ddResult.success) ddBreakdown = ddResult;
+  } catch (_) { /* ignore */ }
+  const ddYear = ddBreakdown ? ddBreakdown.year : soaDeathBreakdownState.year;
+  const ddTable = buildSOADeathBreakdownRows(ddBreakdown ? ddBreakdown.months : []);
+
+  let rows = '';
+  if (result.success && result.data && result.data.length > 0) {
+    // Remittance rows
+    const remittanceRows = result.data.map(t => `
       <tr>
         <td>${escapeHtml(t.xf_no || '')}</td>
         <td>${t.effective_date ? formatDate(t.effective_date) : '-'}</td>
@@ -433,8 +593,29 @@ async function printStatement() {
         <td class="text-right"><strong>${formatCurrency(t.total)}</strong></td>
         <td><span class="badge-print">Active</span></td>
         <td>-</td>
-      </tr>`).join('')
-    : '<tr><td colspan="8" style="text-align:center;color:#94A3B8">No transactions found</td></tr>';
+      </tr>`).join('');
+
+    // Death deduction rows
+    const deathRows = (currentSOADeathDeductions || []).map(dd => {
+      const deathDate = dd.DateOfDeath ? formatDate(new Date(dd.DateOfDeath)) : (dd.DeductedAt ? new Date(dd.DeductedAt).toISOString().split('T')[0] : '-');
+      const cause = dd.CauseOfDeath || 'Death Benefit';
+      return `
+        <tr>
+          <td></td>
+          <td>${deathDate}</td>
+          <td class="text-right">-</td>
+          <td class="text-right">-</td>
+          <td class="text-right">-</td>
+          <td class="text-right"><strong>${formatCurrency(dd.Amount)}</strong></td>
+          <td>Death Deduction</td>
+          <td class="soa-remarks">${escapeHtml(cause)}</td>
+        </tr>`;
+    }).join('');
+
+    rows = remittanceRows + deathRows;
+  } else {
+    rows = '<tr><td colspan="8" style="text-align:center;color:#94A3B8">No transactions found</td></tr>';
+  }
 
   const printWin = window.open('', '_blank');
   if (!printWin) {
@@ -458,6 +639,8 @@ async function printStatement() {
       .info-grid .field { display: flex; }
       .info-grid .label { color: #64748B; min-width: 120px; font-weight: 500; }
       .info-grid .value { color: #1E293B; font-weight: 600; }
+      .info-grid .field { min-width: 0; }
+      .info-grid .value { min-width: 0; white-space: normal; overflow-wrap: anywhere; word-wrap: break-word; }
       table { width: 100%; border-collapse: collapse; font-size: 12pt; margin-bottom: 20px; }
       th { background: #F8FAFC; padding: 8px 10px; text-align: left; font-weight: 700; color: #6B7280; text-transform: uppercase; letter-spacing: 0.3px; border-bottom: 2px solid #E5E7EB; font-size: 12pt; }
       td { padding: 7px 10px; border-bottom: 1px solid #E5E7EB; color: #1F2937; font-size: 12pt; }
@@ -468,6 +651,13 @@ async function printStatement() {
       .death-stat { flex: 1; text-align: center; padding: 12px; background: #F8FAFC; border-radius: 8px; }
       .death-stat .num { font-size: 12pt; font-weight: 700; color: #16A34A; }
       .death-stat .lbl { font-size: 12pt; color: #6B7280; margin-top: 2px; }
+      .dd-table { page-break-inside: avoid; margin-top: 8px; }
+      .dd-table th { background: #16A34A !important; color: #FFFFFF !important; border-bottom: 2px solid #15803D !important; }
+      .dd-table td { background: #FFFDF5 !important; border-bottom: 1px solid #E7E2C9 !important; }
+      .dd-table tbody tr:nth-child(even) td { background: #FFFBEB !important; }
+      .dd-table tbody tr.soa-dd-zero td { color: #9CA3AF !important; }
+      .dd-table .soa-dd-count, .dd-table .soa-dd-amount { font-weight: 700 !important; }
+      .dd-table .dd-total td { background: #FEF9C3 !important; color: #14532D !important; font-weight: 800 !important; border-top: 2px solid #D4A017 !important; }
       .print-footer { text-align: center; margin-top: 32px; padding-top: 16px; border-top: 1px solid #E5E7EB; }
       .print-footer p { font-size: 12pt; color: #9CA3AF; margin-bottom: 2px; }
       @media print { body { padding: 20px; } @page { size: A4 portrait; margin: 12.7mm; } }
@@ -511,6 +701,13 @@ async function printStatement() {
       <div class="death-stat"><div class="num">${deathStats?.PreviousYear || 0}</div><div class="lbl">Previous Year</div></div>
     </div>
 
+    <div class="section-title">Monthly Death Deduction Breakdown (${ddYear})</div>
+    <table class="dd-table">
+      <thead><tr><th>Month</th><th class="text-right">No. of Deaths</th><th class="text-right">Total Amount Deduction</th></tr></thead>
+      <tbody>${ddTable.rows}</tbody>
+      <tfoot><tr class="dd-total"><td>TOTAL</td><td class="text-right">${ddTable.totalDeaths}</td><td class="text-right">${formatCurrency(ddTable.totalAmount)}</td></tr></tfoot>
+    </table>
+
     <div class="print-footer">
       <p>This Statement of Account is system-generated.</p>
       <p>No signature is required.</p>
@@ -540,26 +737,53 @@ async function exportSOAPDF() {
   const printedBy = user ? user.fullName || user.username : 'Unknown';
   const filename = `SOA_${String(member.af_no || '').replace(/[\\/:*?"<>|]/g, '')}_${member.full_name ? member.full_name.replace(/\s+/g, '').replace(/[\\/:*?"<>|]/g, '') : 'Unknown'}_${fmtLocalDate(now)}.pdf`;
 
-  try {
+try {
     const result = await window.api.getSOATransactions(member.Id, { page: 1, pageSize: 500 });
-    if (!result.success) {
-      closeModal();
-      showToast('Failed to load transaction data for PDF', 'error');
-      return;
-    }
 
-    const rows = result.data.map(t => `
-      <tr>
-        <td>${escapeHtml(t.xf_no || '')}</td>
-        <td>${t.effective_date ? formatDate(t.effective_date) : '-'}</td>
-        <td class="text-right">${formatCurrency(t.mf_mk)}</td>
-        <td class="text-right">${formatCurrency(t.msc_savings)}</td>
-        <td class="text-right">${formatCurrency(t.hda_amount)}</td>
-        <td class="text-right"><strong>${formatCurrency(t.total)}</strong></td>
-        <td><span class="badge-print">Active</span></td>
-        <td>-</td>
-      </tr>
-    `).join('');
+    let ddBreakdown = null;
+    try {
+      const ddResult = await window.api.getSOADeathDeductionMonthly(member.Id, soaDeathBreakdownState.year);
+      if (ddResult && ddResult.success) ddBreakdown = ddResult;
+    } catch (_) { /* ignore */ }
+    const ddYear = ddBreakdown ? ddBreakdown.year : soaDeathBreakdownState.year;
+    const ddTable = buildSOADeathBreakdownRows(ddBreakdown ? ddBreakdown.months : []);
+
+    let rows = '';
+    if (result.success && result.data && result.data.length > 0) {
+      // Remittance rows
+      const remittanceRows = result.data.map(t => `
+        <tr>
+          <td>${escapeHtml(t.xf_no || '')}</td>
+          <td>${t.effective_date ? formatDate(t.effective_date) : '-'}</td>
+          <td class="text-right">${formatCurrency(t.mf_mk)}</td>
+          <td class="text-right">${formatCurrency(t.msc_savings)}</td>
+          <td class="text-right">${formatCurrency(t.hda_amount)}</td>
+          <td class="text-right"><strong>${formatCurrency(t.total)}</strong></td>
+          <td><span class="badge-print">Active</span></td>
+          <td>-</td>
+        </tr>`).join('');
+
+      // Death deduction rows
+      const deathRows = (currentSOADeathDeductions || []).map(dd => {
+        const deathDate = dd.DateOfDeath ? formatDate(new Date(dd.DateOfDeath)) : (dd.DeductedAt ? new Date(dd.DeductedAt).toISOString().split('T')[0] : '-');
+        const cause = dd.CauseOfDeath || 'Death Benefit';
+        return `
+          <tr>
+            <td></td>
+            <td>${deathDate}</td>
+            <td class="text-right">-</td>
+            <td class="text-right">-</td>
+            <td class="text-right">-</td>
+            <td class="text-right"><strong>${formatCurrency(dd.Amount)}</strong></td>
+            <td>Death Deduction</td>
+            <td class="soa-remarks">${escapeHtml(cause)}</td>
+          </tr>`;
+      }).join('');
+
+      rows = remittanceRows + deathRows;
+    } else {
+      rows = '<tr><td colspan="8" style="text-align:center;color:#94A3B8">No transactions</td></tr>';
+    }
 
     const status = member.member_status || 'Active';
 
@@ -580,6 +804,8 @@ async function exportSOAPDF() {
   .info-grid .field { display: flex; padding: 4px 0; border-bottom: 1px solid #F8FAFC; }
   .info-grid .label { color: #6B7280; min-width: 130px; font-weight: 500; }
   .info-grid .value { color: #1F2937; font-weight: 600; }
+      .info-grid .field { min-width: 0; }
+      .info-grid .value { min-width: 0; white-space: normal; overflow-wrap: anywhere; word-wrap: break-word; }
   table { width: 100%; border-collapse: collapse; font-size: 12pt; margin-bottom: 24px; }
   th { background: #F8FAFC; padding: 8px 10px; text-align: left; font-weight: 700; color: #6B7280; text-transform: uppercase; letter-spacing: 0.3px; border-bottom: 2px solid #E5E7EB; font-size: 12pt; }
   td { padding: 6px 10px; border-bottom: 1px solid #E5E7EB; color: #1F2937; font-size: 12pt; }
@@ -590,6 +816,13 @@ async function exportSOAPDF() {
   .death-stat { flex: 1; text-align: center; padding: 16px; background: #F8FAFC; border-radius: 8px; border: 1px solid #E5E7EB; }
   .death-stat .num { font-size: 12pt; font-weight: 700; color: #16A34A; }
   .death-stat .lbl { font-size: 12pt; color: #6B7280; margin-top: 4px; }
+  .dd-table { page-break-inside: avoid; margin-top: 8px; }
+  .dd-table th { background: #16A34A !important; color: #FFFFFF !important; border-bottom: 2px solid #15803D !important; }
+  .dd-table td { background: #FFFDF5 !important; border-bottom: 1px solid #E7E2C9 !important; }
+  .dd-table tbody tr:nth-child(even) td { background: #FFFBEB !important; }
+  .dd-table tbody tr.soa-dd-zero td { color: #9CA3AF !important; }
+  .dd-table .soa-dd-count, .dd-table .soa-dd-amount { font-weight: 700 !important; }
+  .dd-table .dd-total td { background: #FEF9C3 !important; color: #14532D !important; font-weight: 800 !important; border-top: 2px solid #D4A017 !important; }
   .footer { text-align: center; margin-top: 40px; padding-top: 20px; border-top: 1px solid #E5E7EB; }
   .footer p { font-size: 12pt; color: #9CA3AF; margin-bottom: 2px; }
   @page { size: A4 portrait; margin: 12.7mm; }
@@ -627,6 +860,12 @@ async function exportSOAPDF() {
       <div class="death-stat"><div class="num">${deathStats?.CurrentYear || 0}</div><div class="lbl">Current Year</div></div>
       <div class="death-stat"><div class="num">${deathStats?.PreviousYear || 0}</div><div class="lbl">Previous Year</div></div>
     </div>
+    <div class="section-title">Monthly Death Deduction Breakdown (${ddYear})</div>
+    <table class="dd-table">
+      <thead><tr><th>Month</th><th class="text-right">No. of Deaths</th><th class="text-right">Total Amount Deduction</th></tr></thead>
+      <tbody>${ddTable.rows}</tbody>
+      <tfoot><tr class="dd-total"><td>TOTAL</td><td class="text-right">${ddTable.totalDeaths}</td><td class="text-right">${formatCurrency(ddTable.totalAmount)}</td></tr></tfoot>
+    </table>
     <div class="footer">
       <p>This Statement of Account is system-generated.</p>
       <p>No signature is required.</p>

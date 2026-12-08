@@ -24,6 +24,54 @@ let dfmSearchTimeout = null;
 
 const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
 
+// Reports must show the member record exactly as stored: no 1/10 minimum and
+// no substitution from the renewal ledger. A stored 0 is valid and stays 0/10.
+function formatReportMembership(status, honoraryYears) {
+  const classification = String(status || 'Regular').trim() || 'Regular';
+  if (classification !== 'Honorary') return `${classification} \u2013 N/A`;
+  const raw = Number(honoraryYears);
+  let years = 0;
+  if (honoraryYears !== null && honoraryYears !== undefined && honoraryYears !== '' && Number.isFinite(raw)) {
+    years = Math.min(10, Math.max(0, Math.trunc(raw)));
+  }
+  return `${classification} \u2013 ${years}/10`;
+}
+
+const MEMBER_LIST_REPORT_TYPES = new Set(['active-members', 'inactive-members', 'deceased-members']);
+const MEMBER_LIST_COLUMNS = [
+  { key: 'num', label: 'No.' },
+  { key: 'full_name', label: "Member's Name" },
+  { key: 'address', label: 'Address', get: m => m.address || m.complete_address || [m.sitio, m.barangay_name, m.municipality_name, m.province_name].filter(Boolean).join(', ') },
+  { key: 'af_no', label: 'AF No.' },
+  { key: 'contact_no', label: 'Contact No.' },
+  { key: 'msc', label: 'MSC' },
+  { key: 'member_status', label: 'Status' },
+  { key: 'membership', label: 'Membership', get: m => formatReportMembership(m.membership_status, m.honorary_years_completed) }
+];
+
+// Plain export rows for Active/Inactive/Deceased, mirroring the on-screen
+// member table (and the Membership cell's combined classification + progress).
+function memberListReportExportRows() {
+  return (reportData || []).map((m, idx) => {
+    const row = {};
+    MEMBER_LIST_COLUMNS.forEach(col => {
+      if (col.key === 'num') {
+        row[col.label] = idx + 1;
+      } else if (col.get) {
+        row[col.label] = col.get(m);
+      } else if (col.key === 'msc') {
+        const raw = m.msc;
+        const n = Number(raw);
+        row[col.label] = raw === null || raw === undefined || raw === '' || !Number.isFinite(n) ? '' : n;
+      } else {
+        const val = m[col.key];
+        row[col.label] = val === null || val === undefined ? '' : val;
+      }
+    });
+    return row;
+  });
+}
+
 async function renderReports() {
   const area = document.getElementById('contentArea');
   area.innerHTML = `
@@ -483,10 +531,10 @@ const MML_PAPER_SIZES = {
 const MML_MARGIN_MM = 12.7; // Mandatory 0.50in print margins on all sides
 
 // High-density default: measured on Long Bond portrait with realistic data
-// (9 columns incl. Sales Coordinator). 7.5pt is the size that holds 40-50 on
+// (8 columns incl. Contact No.). 7.5pt is the size that holds 40-50 on
 // EVERY page: typical 50 members = 1 page; typical/stress 100 members print
 // with every full page ~47-57 rows. 8pt no longer clears the bar once the
-// 9th column forces wraps (worst pages ~33). Floor for readability.
+// Membership column forces wraps (worst pages ~33). Floor for readability.
 // Standard 12pt remains one click away in the Print modal.
 const MML_DENSITY_FONT = 7.5;
 
@@ -514,6 +562,12 @@ function mmlSavedFontSize() {
   return MML_DENSITY_FONT; // default: high-density so 40-50 members fit per page
 }
 let mmlPrintOpts = { paper: mmlSavedPaper(), orientation: mmlSavedOrientation(), fontSize: mmlSavedFontSize(), printer: '' };
+let inactivePrintOpts = { paper: mmlSavedPaper(), orientation: 'landscape', fontSize: mmlSavedFontSize(), printer: '' };
+
+try {
+  const saved = localStorage.getItem('inactiveOrientation');
+  if (saved === 'landscape' || saved === 'portrait') inactivePrintOpts.orientation = saved;
+} catch (_) {}
 
 function mmlPrintFontSize() {
   const v = parseFloat(mmlPrintOpts.fontSize);
@@ -557,6 +611,25 @@ async function generateReport(type) {
     let tableHtml = '';
     if (!reportData || reportData.length === 0) {
       tableHtml = '<p class="text-center" style="color:var(--text-light);padding:20px">No data found</p>';
+    } else if (MEMBER_LIST_REPORT_TYPES.has(type)) {
+      tableHtml = '<table><thead><tr>' + MEMBER_LIST_COLUMNS.map(c => `<th>${escapeHtml(c.label)}</th>`).join('') + '</tr></thead><tbody>';
+      tableHtml += reportData.map((row, idx) => {
+        const cells = MEMBER_LIST_COLUMNS.map(col => {
+          if (col.key === 'num') return `<td class="c">${idx + 1}</td>`;
+          if (col.get) return `<td>${escapeHtml(String(col.get(row)))}</td>`;
+          const val = row[col.key];
+          if (val === null || val === undefined) return '<td></td>';
+          if (col.key === 'msc') {
+            const n = Number(val);
+            return `<td class="text-right">${Number.isFinite(n) ? n.toFixed(2) : escapeHtml(String(val))}</td>`;
+          }
+          if (typeof val === 'number') return `<td class="text-right">${Number(val).toFixed(2)}</td>`;
+          if (val instanceof Date || /^\d{4}-\d{2}-\d{2}/.test(String(val))) return `<td>${formatDate(val)}</td>`;
+          return `<td>${escapeHtml(String(val))}</td>`;
+        });
+        return '<tr>' + cells.join('') + '</tr>';
+      }).join('');
+      tableHtml += '</tbody></table>';
     } else {
       const cols = Object.keys(reportData[0]);
       const currencyCols = ['MF', 'MSC', 'Total', 'COM', 'Net', 'NetDeposit', 'Deposit', 'Fee', 'Payment', 'Savings', 'Amount', 'TotalDeposit'];
@@ -585,19 +658,28 @@ async function generateReport(type) {
             </button>
             <h3>${escapeHtml(label)}</h3>
           </div>
-          <div class="card report-result-card report-result-reveal">
-            <div class="card-header"><h3 id="reportTitle">${escapeHtml(label)}</h3>
-              <div class="btn-group">
-                <button class="btn btn-primary btn-sm" onclick="exportReportPDF()">Export PDF</button>
-                <button class="btn btn-success btn-sm" onclick="exportReportExcel()">Export Excel</button>
-                <button class="btn btn-secondary btn-sm" onclick="exportReportCSV()">Export CSV</button>
-                <button class="btn btn-outline btn-sm" onclick="printReport()">Print</button>
+            <div class="card report-result-card report-result-reveal">
+              <div class="card-header"><h3 id="reportTitle">${escapeHtml(label)}</h3>
+                <div class="btn-group">
+                  ${type === 'inactive-members' ? `
+                    <button id="inactivePdfLandscapeBtn" class="btn btn-primary btn-sm" onclick="exportInactiveMembersPDF('landscape')">PDF (Landscape)</button>
+                    <button id="inactivePdfPortraitBtn" class="btn btn-primary btn-sm" onclick="exportInactiveMembersPDF('portrait')">PDF (Portrait)</button>
+                    <button class="btn btn-success btn-sm" onclick="exportReportExcel()">Export Excel</button>
+                    <button class="btn btn-secondary btn-sm" onclick="exportReportCSV()">Export CSV</button>
+                    <button class="btn btn-outline btn-sm" onclick="showInactivePrintOptions()">Print</button>
+                  ` : `
+                    <button class="btn btn-primary btn-sm" onclick="exportReportPDF()">Export PDF</button>
+                    <button class="btn btn-success btn-sm" onclick="exportReportExcel()">Export Excel</button>
+                    <button class="btn btn-secondary btn-sm" onclick="exportReportCSV()">Export CSV</button>
+                    <button class="btn btn-outline btn-sm" onclick="printReport()">Print</button>
+                  `}
+                </div>
               </div>
-            </div>
             <div class="card-body"><div id="reportContent" class="table-container">${tableHtml}</div></div>
           </div>
         </div>`;
       setTimeout(() => container.querySelector('.report-result-wrap')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 150);
+      if (type === 'inactive-members') { inactiveRefreshPDFButtons(); }
     }
   } catch (err) {
     console.error('generateReport error:', err);
@@ -705,7 +787,7 @@ function buildRemittanceSlipFragment(data, monthLabel) {
     const name = d.full_name || d.MemberName || '';
     return `<tr>
       <td class="c">${escapeHtml(d.AFNo || '')}</td>
-      <td class="l">${escapeHtml(parseMemberNameForDisplay(name))}</td>
+      <td class="l name-cell">${escapeHtml(parseMemberNameForDisplay(name))}</td>
       <td class="l">${escapeHtml(d.SalesCoordinator || '')}</td>
       <td class="r">${mf.toFixed(2)}</td>
       <td class="r">${msc.toFixed(2)}</td>
@@ -752,6 +834,7 @@ function buildRemittanceSlipFragment(data, monthLabel) {
   .slip-fragment tbody td { border:1px solid #000;padding:4px;font-size:9pt;vertical-align:middle; }
   .slip-fragment td.c { text-align:center; }
   .slip-fragment td.l { text-align:left;padding-left:6px; }
+  .slip-fragment td.name-cell { white-space: normal; overflow-wrap: anywhere; word-wrap: break-word; }
   .slip-fragment td.r { text-align:right;padding-right:6px;font-variant-numeric:tabular-nums; }
   .slip-fragment .totals-row td { font-weight:700;border-top:2px solid #000;padding:5px 4px; }
   .slip-fragment .sig-section { margin-top:18px; }
@@ -864,7 +947,7 @@ function buildRemittanceSlipHTML(data) {
     const name = d.full_name || d.MemberName || '';
     return `<tr>
       <td class="c">${escapeHtml(d.AFNo || '')}</td>
-      <td class="l">${escapeHtml(parseMemberNameForDisplay(name))}</td>
+      <td class="l name-cell">${escapeHtml(parseMemberNameForDisplay(name))}</td>
       <td class="l">${escapeHtml(d.SalesCoordinator || '')}</td>
       <td class="r">${mf.toFixed(2)}</td>
       <td class="r">${msc.toFixed(2)}</td>
@@ -908,6 +991,7 @@ function buildRemittanceSlipHTML(data) {
   tbody td { border: 1px solid #000; padding: 3px 3px; font-size: 12pt; vertical-align: middle; }
   td.c { text-align: center; }
   td.l { text-align: left; padding-left: 6px; }
+  td.name-cell { white-space: normal; overflow-wrap: anywhere; word-wrap: break-word; }
   td.r { text-align: right; padding-right: 6px; font-variant-numeric: tabular-nums; }
   .totals-row td { font-weight: 700; border-top: 2px solid #000; padding: 3px 4px; }
   .sig-section { margin-top: 10px; width: 100%; }
@@ -997,6 +1081,7 @@ function getSlipPrintOverrideStyle() {
   table { font-size:7pt !important; }
   thead th { font-size:7pt !important; padding:2px 3px !important; }
   tbody td { font-size:7pt !important; padding:2px 3px !important; height:4mm !important; }
+  td.name-cell { height:auto !important; }
   .totals-row td { font-size:7pt !important; padding:2px 3px !important; }
   .sig-label { font-size:7pt !important; }
   .print-info { font-size:6pt !important; }
@@ -1458,7 +1543,7 @@ function renderRFRResult() {
       <td>${escapeHtml(m.district || '')}</td>
       <td>${escapeHtml(m.Barangay || '')}</td>
       <td>${escapeHtml(m.SalesCoordinator || '')}</td>
-      <td>${escapeHtml(m.membership_status || '')}</td>
+      <td>${escapeHtml(formatReportMembership(m.membership_status, m.honorary_years_completed))}</td>
       <td>${formatDate(m.registration_date)}</td>
       <td>${formatDate(m.renewal_date)}</td>
       <td class="text-center ${daysClass}">${days >= 0 ? days : 'Expired'}</td>
@@ -1718,15 +1803,19 @@ function renderMMLResult() {
     return `<tr>
       <td class="text-center">${rowNum}</td>
       <td>${escapeHtml(m.full_name || '')}</td>
-      <td>${escapeHtml(m.address || '')}</td>
+      <td>${m.sitio ? escapeHtml(m.sitio) + ', ' : ''}${escapeHtml(m.address || '')}</td>
       <td>${escapeHtml(m.af_no || '')}</td>
       <td style="font-weight:700;color:${renewalColor}">${m.renewal_date ? formatDate(m.renewal_date) : '—'}</td>
-      <td>${escapeHtml(m.SalesCoordinator || '')}</td>
+      <td>${escapeHtml(m.contact_no || 'N/A')}</td>
       <td class="text-right">${formatCurrency(balance)}</td>
-      <td></td>
-      <td></td>
+      <td class="text-center">${escapeHtml(formatReportMembership(m.membership_status, m.honorary_years_completed))}</td>
     </tr>`;
   }).join('');
+
+  // Conditional Sales Coordinator heading: shown only when ALL displayed
+  // members belong to the same Sales Coordinator (hidden otherwise).
+  const previewSCs = [...new Set(reportData.map(m => (m.SalesCoordinator || '').trim()).filter(Boolean))];
+  const previewSC = previewSCs.length === 1 ? previewSCs[0] : '';
 
   container.innerHTML = `
     <div class="report-result-wrap">
@@ -1767,6 +1856,7 @@ function renderMMLResult() {
               <span>Generated By: ${escapeHtml(userName)}</span>
               <span>Generated: ${genDate} ${genTime}</span>
             </div>
+            ${previewSC ? `<div class="mml-sc-heading">Sales Coordinator: ${escapeHtml(previewSC)}</div>` : ''}
             <table class="mml-report-table">
               <thead>
                 <tr>
@@ -1775,10 +1865,9 @@ function renderMMLResult() {
                   <th>Address</th>
                   <th style="width:90px">AF No.</th>
                   <th style="width:120px">Renewal Date</th>
-                  <th>Sales Coordinator</th>
+                  <th>Contact No.</th>
                   <th style="width:90px">Balance</th>
-                  <th style="width:80px">Deposit</th>
-                  <th style="width:80px">Signature</th>
+                  <th style="width:100px">Membership</th>
                 </tr>
               </thead>
               <tbody>${rows}</tbody>
@@ -1878,6 +1967,7 @@ function renderDFMResult() {
     return;
   }
 
+  const dfmColWidths = ['3.5%', '8%', '19%', '7%', '9%', '8%', '8%', '10%', '8%', '8%', '11.5%'];
   let totalShortage = 0;
   const rows = reportData.map((m, idx) => {
     const balance = parseFloat(m.computed_balance) || 0;
@@ -1888,13 +1978,12 @@ function renderDFMResult() {
       <td>${escapeHtml(m.af_no || '')}</td>
       <td>${escapeHtml(m.full_name || '')}</td>
       <td>${escapeHtml(m.district || '')}</td>
-      <td>${escapeHtml(m.Barangay || '')}</td>
-      <td>${escapeHtml(m.SalesCoordinator || '')}</td>
       <td class="text-right">${formatCurrency(balance)}</td>
       <td class="text-right">${formatCurrency(m.required_msc || 100)}</td>
       <td class="text-right text-danger">${formatCurrency(shortage)}</td>
       <td>${m.last_deposit_date ? formatDate(m.last_deposit_date) : '-'}</td>
       <td>${escapeHtml(m.contact_no || '')}</td>
+      <td class="text-center">${escapeHtml(formatReportMembership(m.membership_status, m.honorary_years_completed))}</td>
       <td><span class="badge badge-red">${escapeHtml(m.remarks || 'Subscription')}</span></td>
     </tr>`;
   }).join('');
@@ -1938,21 +2027,21 @@ function renderDFMResult() {
               <span>Generated By: ${escapeHtml(userName)}</span>
               <span>Generated: ${genDate} ${genTime}</span>
             </div>
-            <table class="mml-report-table">
+            <table class="mml-report-table dfm-compact-table">
+              <colgroup>${dfmColWidths.map(w => `<col style="width:${w}">`).join('')}</colgroup>
               <thead>
                 <tr>
-                  <th style="width:40px">No.</th>
+                  <th>No.</th>
                   <th>Member ID</th>
                   <th>Member Name</th>
                   <th>District</th>
-                  <th>Barangay</th>
-                  <th>Sales Coordinator</th>
-                  <th style="width:100px">Current MSC Balance</th>
-                  <th style="width:90px">Required MSC</th>
-                  <th style="width:90px">Balance Shortage</th>
-                  <th style="width:110px">Last Deposit Date</th>
+                  <th>Current MSC Balance</th>
+                  <th>Required MSC</th>
+                  <th>Balance Shortage</th>
+                  <th>Last Deposit Date</th>
                   <th>Contact Number</th>
-                  <th style="width:90px">Remarks</th>
+                  <th>Membership</th>
+                  <th>Remarks</th>
                 </tr>
               </thead>
               <tbody>${rows}</tbody>
@@ -1971,6 +2060,10 @@ function closeReportResult() {
 }
 
 function printReport() {
+  if (currentReportType === 'inactive-members') {
+    printInactiveMembersReport();
+    return;
+  }
   const titleEl = document.getElementById('reportTitle');
   const contentEl = document.getElementById('reportContent');
   if (!titleEl || !contentEl) return;
@@ -1985,7 +2078,7 @@ function printReport() {
     <html><head><title>${escapeHtml(title)}</title>
     <style>body{font-family:'Segoe UI',sans-serif;padding:20px}
     h2{color:#16A34A}table{width:100%;border-collapse:collapse}
-    th,td{padding:6px 8px;border:1px solid #E5E7EB;font-size:12px}
+    th,td{padding:6px 8px;border:1px solid #E5E7EB;font-size:12px;white-space:normal;overflow-wrap:anywhere;word-wrap:break-word}
     th{background:#F8FAFC;font-weight:600;color:#6B7280}.footer{text-align:center;color:#9CA3AF;margin-top:20px;font-size:11px}
     </style></head><body>
     <h2>${escapeHtml(title)}</h2>${content}
@@ -1997,16 +2090,19 @@ function printReport() {
 
 function exportReportCSV() {
   if (!reportData || reportData.length === 0) { showToast('No data to export', 'warning'); return; }
-  const cols = Object.keys(reportData[0]);
+  const isMemberList = MEMBER_LIST_REPORT_TYPES.has(currentReportType);
+  const cols = isMemberList ? MEMBER_LIST_COLUMNS.map(c => c.label) : Object.keys(reportData[0]);
+  const rows = isMemberList ? memberListReportExportRows() : reportData;
   const csv = [cols.join(',')];
-  reportData.forEach(row => {
+  rows.forEach(row => {
     csv.push(cols.map(c => {
       const v = row[c];
       if (v === null || v === undefined) return '';
-      return `"${csvSafe(v).replace(/"/g, '""')}"`;
+      const safe = isMemberList && c === 'No.' ? String(v) : csvSafe(v);
+      return `"${safe.replace(/"/g, '""')}"`;
     }).join(','));
   });
-  const blob = new Blob([csv.join('\n')], { type: 'text/csv' });
+  const blob = new Blob(['\uFEFF' + csv.join('\n')], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -2017,16 +2113,25 @@ function exportReportCSV() {
 }
 
 async function exportReportPDF() {
+  if (currentReportType === 'inactive-members') {
+    return exportInactiveMembersPDF();
+  }
   if (!reportData || reportData.length === 0) { showToast('No data to export', 'warning'); return; }
   showLoading();
   try {
     const title = document.getElementById('reportTitle').textContent;
-    const cols = Object.keys(reportData[0]);
+    const isMemberList = MEMBER_LIST_REPORT_TYPES.has(currentReportType);
+    const cols = isMemberList ? MEMBER_LIST_COLUMNS.map(c => c.label) : Object.keys(reportData[0]);
+    const exportRows = isMemberList ? memberListReportExportRows() : reportData;
     const currencyCols = ['MF', 'MSC', 'Total', 'COM', 'Net', 'NetDeposit', 'Deposit', 'Fee', 'Payment', 'Savings', 'Amount', 'TotalDeposit'];
-    let rowsHtml = reportData.map(row => {
+    let rowsHtml = exportRows.map(row => {
       return '<tr>' + cols.map(c => {
         const val = row[c];
         if (val === null || val === undefined) return '<td></td>';
+        if (isMemberList) {
+          if (c === 'MSC') return `<td class="text-right">${formatCurrency(val)}</td>`;
+          return `<td>${escapeHtml(String(val))}</td>`;
+        }
         if (typeof val === 'number') {
           if (currencyCols.some(k => c.toLowerCase() === k.toLowerCase())) return `<td class="text-right">${formatCurrency(val)}</td>`;
           return `<td class="text-right">${Number(val).toFixed(2)}</td>`;
@@ -2047,7 +2152,7 @@ async function exportReportPDF() {
   .header p { color: #6B7280; font-size: 12pt; margin-top: 2px; }
   table { width: 100%; border-collapse: collapse; font-size: 12pt; margin-top: 16px; }
   th { background: #0B3D2E; color: #fff; padding: 8px 10px; text-align: left; font-weight: 700; font-size: 12pt; text-transform: uppercase; letter-spacing: 0.3px; }
-  td { padding: 6px 10px; border-bottom: 1px solid #E5E7EB; color: #1F2937; font-size: 12pt; }
+  td { padding: 6px 10px; border-bottom: 1px solid #E5E7EB; color: #1F2937; font-size: 12pt; white-space: normal; overflow-wrap: anywhere; word-wrap: break-word; }
   tr:nth-child(even) td { background: #F8FAFC; }
   .text-right { text-align: right; }
   .footer { text-align: center; margin-top: 32px; padding-top: 16px; border-top: 1px solid #E5E7EB; font-size: 12pt; color: #9CA3AF; }
@@ -2081,7 +2186,10 @@ async function exportReportExcel() {
   if (!reportData || reportData.length === 0) { showToast('No data to export', 'warning'); return; }
   showLoading();
   try {
-    const result = await window.api.exportExcel(reportData, `report_${currentReportType}_${fmtLocalDate()}.xlsx`);
+    const exportData = MEMBER_LIST_REPORT_TYPES.has(currentReportType)
+      ? memberListReportExportRows()
+      : reportData;
+    const result = await window.api.exportExcel(exportData, `report_${currentReportType}_${fmtLocalDate()}.xlsx`);
     if (!result.success) { showToast('Excel Export Failed: ' + result.error, 'error'); return; }
     const blob = new Blob([new Uint8Array(result.data)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     const url = URL.createObjectURL(blob);
@@ -2107,15 +2215,17 @@ function mmlRenewalDue(renewalDate) {
   return diffDays <= 30;
 }
 
-function mmlBuildRows() {
-  return reportData.map((m, idx) => ({
+function mmlBuildRows(data) {
+  const rows = Array.isArray(data) ? data : (reportData || []);
+  return rows.map((m, idx) => ({
     num: idx + 1,
     name: m.full_name || '',
-    address: [m.barangay_name, m.municipality_name].filter(Boolean).join(', '),
+    address: m.address || m.complete_address || [m.sitio, m.barangay_name, m.municipality_name].filter(Boolean).join(', '),
     afno: m.af_no || '',
-    sc: m.SalesCoordinator || '',
+    phone: m.contact_no || 'N/A',
     balance: parseFloat(m.computed_balance) || 0,
-    renewal_date: m.renewal_date || ''
+    renewal_date: m.renewal_date || '',
+    membership: formatReportMembership(m.membership_status, m.honorary_years_completed)
   }));
 }
 
@@ -2135,8 +2245,8 @@ function generateMMLHTML(logoUrl, printOpts) {
   const pageCss = orientation === 'landscape'
     ? `${paperDef.heightMm}mm ${paperDef.widthMm}mm`
     : `${paperDef.widthMm}mm ${paperDef.heightMm}mm`;
-  const isAll = mmlIsAllMonths();
-  const periodLabel = mmlPeriodLabel();
+  const isAll = opts.isAll !== undefined ? !!opts.isAll : mmlIsAllMonths();
+  const periodLabel = opts.periodLabel || mmlPeriodLabel();
   const periodUpper = periodLabel.toUpperCase();
   // Scope without the trailing "MEMBERS" word: "OCTOBER 2026" or "ALL".
   const scopeUpper = isAll ? 'ALL' : periodUpper;
@@ -2146,13 +2256,12 @@ function generateMMLHTML(logoUrl, printOpts) {
   const dense = F < 12;
   const H = dense ? F : 12; // header/title/column-header size
   // Column order MUST match thead/tbody: No, Name, Address, AF, Renewal,
-  // SalesCoordinator, Balance, Deposit, Signature.
+  // Phone, Balance, Membership.
   // NOTE: every header label must fit its column on ONE line, else centered
-  // header text bleeds into the neighbour cell (seen: Deposit vs Signature).
-  // Renewal 11% fits "Sep 25, 2026"; Deposit 6% fits "Deposit" at 8pt.
+  // header text bleeds into the neighbour cell.
   const colW = dense
-    ? ['4%', '19%', '22%', '7%', '11%', '16%', '8%', '6%', '7%']
-    : ['4%', '18%', '18%', '7%', '10%', '12%', '9%', '9%', '13%'];
+    ? ['4%', '20%', '24%', '7%', '13%', '15%', '8%', '9%']
+    : ['4%', '19%', '20%', '8%', '13%', '13%', '10%', '13%'];
   const cellPad = F <= 9 ? '2px 3px' : '3px 4px';
   const now = new Date();
   const genDate = formatDate(fmtLocalDate(now));
@@ -2160,15 +2269,27 @@ function generateMMLHTML(logoUrl, printOpts) {
   const user = getCurrentUser();
   const userName = user?.fullName || user?.username || 'Administrator';
 
-  const rows = mmlBuildRows();
+  const rows = mmlBuildRows(opts.data);
+  // Conditional Sales Coordinator heading: show the name above the table only
+  // when ALL displayed members belong to the same Sales Coordinator. Hidden
+  // when multiple coordinators are represented or none is assigned.
+  const rawRows = Array.isArray(opts.data) ? opts.data : (reportData || []);
+  const uniqueSCs = [...new Set(rawRows.map(m => (m.SalesCoordinator || '').trim()).filter(Boolean))];
+  const singleSC = uniqueSCs.length === 1 ? uniqueSCs[0] : '';
+  const reportTitle = opts.title || 'Member Master List';
+  const infoLeft = opts.infoLeft || `MONTH UPDATE : ${periodUpper}`;
+  const infoRight = opts.infoRight || (isAll ? 'All Members' : `Month of ${periodLabel}`);
+  const showDiedReference = opts.showDiedReference !== false;
 
   const MONTH_ABBR = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
   // Two compact lines of six months (saves a full line-pair vs the old layout).
-  const diedCells = MONTH_ABBR.slice(0, 6).map((abbr, i) =>
-    `<span class="died-m">${abbr}: ${mmlDiedMonthly[i + 1] || 0}</span>`
-  ).join('') + '<br>' + MONTH_ABBR.slice(6).map((abbr, i) =>
-    `<span class="died-m">${abbr}: ${mmlDiedMonthly[i + 7] || 0}</span>`
-  ).join('');
+  const diedCells = showDiedReference
+    ? MONTH_ABBR.slice(0, 6).map((abbr, i) =>
+        `<span class="died-m">${abbr}: ${mmlDiedMonthly[i + 1] || 0}</span>`
+      ).join('') + '<br>' + MONTH_ABBR.slice(6).map((abbr, i) =>
+        `<span class="died-m">${abbr}: ${mmlDiedMonthly[i + 7] || 0}</span>`
+      ).join('')
+    : '';
 
   const tableRows = rows.map(r => {
     const due = mmlRenewalDue(r.renewal_date);
@@ -2184,10 +2305,9 @@ function generateMMLHTML(logoUrl, printOpts) {
     <td>${escapeHtml(r.address)}</td>
     <td class="c">${escapeHtml(r.afno)}</td>
     <td class="c" style="color:${renewalColor};font-weight:700">${renewalDateLabel}</td>
-    <td>${escapeHtml(r.sc)}</td>
+    <td>${escapeHtml(r.phone)}</td>
     <td class="c">${formatCurrency(r.balance)}</td>
-    <td></td>
-    <td></td>
+    <td class="c">${escapeHtml(r.membership)}</td>
   </tr>`;
   }).join('');
 
@@ -2196,7 +2316,7 @@ function generateMMLHTML(logoUrl, printOpts) {
     : '';
 
   return `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Member Master List - ${escapeHtml(periodLabel)}</title>
+<html><head><meta charset="utf-8"><title>${opts.title ? escapeHtml(opts.title) : `Member Master List - ${escapeHtml(periodLabel)}`}</title>
 <style>
   @page {
     size: ${pageCss};
@@ -2309,6 +2429,13 @@ function generateMMLHTML(logoUrl, printOpts) {
   .month-info-right {
     text-align: right;
   }
+  .sc-heading {
+    text-align: left;
+    font-size: ${F}pt;
+    font-weight: 700;
+    color: #000;
+    margin: 2px 0 ${dense ? '2px' : '4px'} 0;
+  }
 
   .died-reference {
     text-align: left;
@@ -2349,6 +2476,7 @@ function generateMMLHTML(logoUrl, printOpts) {
     vertical-align: middle;
     color: #000;
     font-size: ${F}pt;
+    white-space: normal;
     overflow-wrap: break-word;
     word-wrap: break-word;
   }
@@ -2370,13 +2498,15 @@ function generateMMLHTML(logoUrl, printOpts) {
 </div>
 
 <div class="report-title">
-  <h1>Member Master List</h1>
+  <h1>${escapeHtml(reportTitle)}</h1>
 </div>
 
 <div class="month-info">
-  <span class="month-info-left">MONTH UPDATE : ${periodUpper}</span>
-  <span class="month-info-right">${isAll ? 'All Members' : `Month of ${escapeHtml(periodLabel)}`}</span>
+  <span class="month-info-left">${escapeHtml(infoLeft)}</span>
+  <span class="month-info-right">${escapeHtml(infoRight)}</span>
 </div>
+
+${singleSC ? `<div class="sc-heading">Sales Coordinator: ${escapeHtml(singleSC)}</div>` : ''}
 
 <table>
   <colgroup>
@@ -2389,16 +2519,15 @@ function generateMMLHTML(logoUrl, printOpts) {
       <th>Address</th>
       <th>AF No.</th>
       <th>Renewal Date</th>
-      <th>Sales Coordinator</th>
+      <th>Contact No.</th>
       <th>Balance</th>
-      <th>Deposit</th>
-      <th>Signature</th>
+      <th>Membership</th>
     </tr>
   </thead>
   <tbody>${tableRows}</tbody>
 </table>
 
-<div class="died-reference">DIED REFERENCE NO. OF ${scopeUpper} MEMBERS :<br>${diedCells}</div>
+${showDiedReference ? `<div class="died-reference">DIED REFERENCE NO. OF ${scopeUpper} MEMBERS :<br>${diedCells}</div>` : ''}
 
 </body></html>`;
 }
@@ -2651,16 +2780,16 @@ async function silentMMLPrint() {
 
 function exportMMLCSV() {
   if (!reportData || reportData.length === 0) { showToast('No data to export', 'warning'); return; }
-  const headers = ['No.','Member\'s Name','Address','AF No.','Renewal Date','Sales Coordinator','Balance','Deposit','Signature'];
+  const headers = ['No.','Member\'s Name','Address','AF No.','Renewal Date','Contact No.','Balance','Membership'];
   const csv = [headers.join(',')];
   const rows = mmlBuildRows();
   rows.forEach(r => {
     csv.push([
       r.num, r.name, r.address,
-      r.afno, r.renewal_date, r.sc, r.balance, '', ''
+      r.afno, r.renewal_date, r.phone, r.balance, r.membership
     ].map(csvCell).join(','));
   });
-  const blob = new Blob([csv.join('\n')], { type: 'text/csv' });
+  const blob = new Blob(['\uFEFF', csv.join('\n')], { type: 'text/csv' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -2681,10 +2810,9 @@ async function exportMMLExcel() {
       'Address': r.address,
       'AF No.': r.afno,
       'Renewal Date': r.renewal_date,
-      'Sales Coordinator': r.sc,
+      'Contact No.': r.phone,
       'Balance': r.balance,
-      'Deposit': '',
-      'Signature': ''
+      'Membership': r.membership
     }));
     const result = await window.api.exportExcel(exportData, `MemberMasterList_${mmlFileLabel()}.xlsx`);
     if (!result.success) { showToast('Excel Export Failed: ' + result.error, 'error'); return; }
@@ -2697,6 +2825,313 @@ async function exportMMLExcel() {
     URL.revokeObjectURL(url);
     showToast('Excel exported');
   } catch (e) { showToast('Excel export failed: ' + e.message, 'error'); }
+  hideLoading();
+}
+
+// ===== INACTIVE MEMBERS REPORT (MASTERLIST PRINT LAYOUT) =====
+// The on-screen Inactive report and its query/filters are unchanged. Printing
+// reuses the Masterlist HTML generator with a read-only fetch of the same
+// inactive members so Address, Sales Coordinator and Balance match the MML.
+
+async function fetchInactiveMembersForPrint() {
+  const result = await window.api.getMembers({
+    page: 1,
+    pageSize: 100000,
+    exportAll: true,
+    status: 'Inactive'
+  });
+  if (!result || !result.success) {
+    throw new Error(result?.error || 'Failed to load inactive members');
+  }
+  const seen = new Set();
+  const rows = (result.data || []).filter(m => {
+    if (m.Id === null || m.Id === undefined) return false;
+    const key = String(m.Id);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  rows.sort((a, b) => {
+    const byName = String(a.full_name || '').localeCompare(String(b.full_name || ''));
+    if (byName !== 0) return byName;
+    return String(a.af_no || '').localeCompare(String(b.af_no || ''));
+  });
+  return rows;
+}
+
+async function buildInactiveMembersPrintHTML(opts = {}) {
+  const data = await fetchInactiveMembersForPrint();
+  if (data.length === 0) return { html: '', count: 0 };
+  const paper = MML_PAPER_SIZES[opts.paper] ? opts.paper : inactivePrintOpts.paper;
+  const orientation = opts.orientation === 'portrait' ? 'portrait'
+    : opts.orientation === 'landscape' ? 'landscape' : inactivePrintOpts.orientation;
+  const fontSize = opts.fontSize || inactivePrintOpts.fontSize;
+  const logo = await getPrintLogo();
+  const html = generateMMLHTML(logo, {
+    paper,
+    orientation,
+    fontSize,
+    data,
+    title: 'Inactive Members',
+    periodLabel: 'Inactive Accounts',
+    isAll: true,
+    infoLeft: 'ACCOUNT STATUS : INACTIVE',
+    infoRight: 'All Inactive Members',
+    showDiedReference: false
+  });
+  return { html, count: data.length };
+}
+
+async function printInactiveMembersReport(opts = inactivePrintOpts) {
+  if (!reportData || reportData.length === 0) { showToast('No data to print', 'warning'); return; }
+  showLoading();
+  try {
+    const { html, count } = await buildInactiveMembersPrintHTML(opts);
+    if (count === 0) { showToast('No inactive members to print', 'warning'); return; }
+    const printWin = window.open('', '_blank');
+    if (!printWin) { showToast('Popup blocked. Please allow popups, then try again.', 'error'); return; }
+    printWin.document.write(html);
+    printWin.document.close();
+    printWin.onload = function() {
+      printWin.focus();
+      printWin.print();
+    };
+    // The @page rule pre-selects the chosen paper/orientation; the OS print dialog
+    // keeps the final choice (same behavior as the Masterlist).
+  } catch (e) { showToast('Print failed: ' + e.message, 'error'); } finally { hideLoading(); }
+}
+
+async function exportInactiveMembersPDF(orientation) {
+  if (!reportData || reportData.length === 0) { showToast('No data to export', 'warning'); return; }
+  showLoading();
+  try {
+    const ori = orientation === 'portrait' ? 'portrait' : 'landscape';
+    const opts = { ...inactivePrintOpts, orientation: ori };
+    const { html, count } = await buildInactiveMembersPrintHTML(opts);
+    if (count === 0) { showToast('No inactive members to export', 'warning'); return; }
+    const def = MML_PAPER_SIZES[inactivePrintOpts.paper] || MML_PAPER_SIZES.long;
+    const f = `${inactivePrintOpts.fontSize}pt`;
+    const filename = `InactiveMembers_${inactivePaperShort()}_${ori}_${f}_${fmtLocalDate()}.pdf`;
+    let pdfResult;
+    if (typeof window.api.exportPrintToPDFCustom === 'function') {
+      pdfResult = await window.api.exportPrintToPDFCustom(html, filename, {
+        widthMicrons: Math.round(def.widthMm * 1000),
+        heightMicrons: Math.round(def.heightMm * 1000),
+        landscape: ori === 'landscape'
+      });
+    } else {
+      pdfResult = await (ori === 'landscape' ? window.api.exportPrintToPDFLandscape : window.api.exportPrintToPDFPortrait)(html, filename);
+    }
+    if (!pdfResult.success) { showToast('PDF Export Failed: ' + pdfResult.error, 'error'); return; }
+    const blob = new Blob([new Uint8Array(pdfResult.data)], { type: 'application/pdf' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = pdfResult.filename;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('PDF exported successfully');
+  } catch (e) { showToast('PDF export failed: ' + e.message, 'error'); } finally { hideLoading(); }
+}
+
+function inactivePaperShort() {
+  const def = MML_PAPER_SIZES[inactivePrintOpts.paper] || MML_PAPER_SIZES.long;
+  return def.label.replace(' Bond Paper', '');
+}
+
+function inactivePrintSummary() {
+  const def = MML_PAPER_SIZES[inactivePrintOpts.paper] || MML_PAPER_SIZES.long;
+  const ori = inactivePrintOpts.orientation === 'landscape' ? 'Landscape' : 'Portrait';
+  const F = inactivePrintOpts.fontSize;
+  const dens = F < 12 ? `High-density ${F}pt (~50 members/page on Long portrait)` : `Standard ${F}pt`;
+  return `${def.label} (${def.dims}) · ${ori} · margins 0.5in · ${dens}`;
+}
+
+function inactiveRefreshPrintSummary() {
+  const s = document.getElementById('inactivePrintSummary');
+  if (s) s.textContent = `${inactivePrintSummary()} · ${reportData?.length || 0} member(s)`;
+}
+
+function inactiveRefreshPDFButtons() {
+  const l = document.getElementById('inactivePdfLandscapeBtn');
+  const p = document.getElementById('inactivePdfPortraitBtn');
+  const f = `${inactivePrintOpts.fontSize}pt`;
+  const paper = inactivePaperShort();
+  if (l) l.textContent = `PDF (${paper} · Landscape · ${f})`;
+  if (p) p.textContent = `PDF (${paper} · Portrait · ${f})`;
+}
+
+function showInactivePrintOptions() {
+  if (!reportData || reportData.length === 0) { showToast('No data to print', 'warning'); return; }
+  closeInactivePrintOptions();
+  const paperOpts = Object.entries(MML_PAPER_SIZES).map(([k, d]) =>
+    `<option value="${k}" ${inactivePrintOpts.paper === k ? 'selected' : ''}>${escapeHtml(d.label)} — ${escapeHtml(d.dims)}</option>`
+  ).join('');
+  const el = document.createElement('div');
+  el.id = 'inactivePrintModal';
+  el.className = 'mml-print-overlay';
+  el.innerHTML = `
+    <div class="mml-print-card" role="dialog" aria-label="Print options">
+      <div class="mml-print-header"><h3>Print Inactive Members</h3></div>
+      <div class="mml-print-body">
+        <div class="mml-print-group">
+          <label for="inactivePaperSel">Paper size</label>
+          <select id="inactivePaperSel" onchange="onInactivePaperChange()">${paperOpts}</select>
+        </div>
+        <div class="mml-print-group">
+          <label>Orientation</label>
+          <div class="mml-print-radio">
+            <label><input type="radio" name="inactiveOri" value="portrait" ${inactivePrintOpts.orientation === 'portrait' ? 'checked' : ''} onchange="onInactiveOrientationChange(this.value)"> Portrait</label>
+            <label><input type="radio" name="inactiveOri" value="landscape" ${inactivePrintOpts.orientation === 'landscape' ? 'checked' : ''} onchange="onInactiveOrientationChange(this.value)"> Landscape (default)</label>
+          </div>
+        </div>
+        <div class="mml-print-group">
+          <label>Density</label>
+          <div class="mml-print-radio">
+            <label><input type="radio" name="inactiveDensity" value="standard" ${inactivePrintOpts.fontSize >= 12 ? 'checked' : ''} onchange="onInactiveDensityChange(this.value)"> Standard 12pt</label>
+            <label><input type="radio" name="inactiveDensity" value="high" ${inactivePrintOpts.fontSize < 12 ? 'checked' : ''} onchange="onInactiveDensityChange(this.value)"> High-density ${MML_DENSITY_FONT}pt (~50/page, default)</label>
+          </div>
+        </div>
+        <div class="mml-print-group">
+          <label for="inactivePrinterSel">Printer (silent print only)</label>
+          <select id="inactivePrinterSel"><option value="">Loading printers…</option></select>
+        </div>
+        <div id="inactivePrintSummary" class="mml-print-summary">${escapeHtml(inactivePrintSummary())} · ${reportData.length} member(s)</div>
+        <div class="mml-print-note">The OS print dialog keeps final control of paper size and margins — please confirm <b>paper size</b> matches the selection above before printing. The PDF buttons always use the exact selected size.</div>
+      </div>
+      <div class="mml-print-actions">
+        <button class="btn btn-outline btn-sm" onclick="previewInactivePrint()">Preview</button>
+        <button class="btn btn-primary btn-sm" onclick="closeInactivePrintOptions(); printInactiveMembersReport(inactivePrintOpts)">Print (dialog)</button>
+        <button class="btn btn-success btn-sm" onclick="silentInactivePrint()">Silent print</button>
+        <button class="btn btn-secondary btn-sm" onclick="closeInactivePrintOptions()">Cancel</button>
+      </div>
+    </div>`;
+  document.body.appendChild(el);
+  loadInactivePrinters();
+  inactiveRefreshPrintSummary();
+}
+
+function closeInactivePrintOptions() {
+  document.getElementById('inactivePrintModal')?.remove();
+}
+
+function onInactivePaperChange() {
+  const v = document.getElementById('inactivePaperSel')?.value;
+  if (v && MML_PAPER_SIZES[v]) {
+    inactivePrintOpts.paper = v;
+    mmlPrintOpts.paper = v;
+    try { localStorage.setItem('mmlPaperSize', v); } catch (_) {}
+  }
+  inactiveRefreshPrintSummary();
+  inactiveRefreshPDFButtons();
+}
+
+function onInactiveOrientationChange(v) {
+  inactivePrintOpts.orientation = v === 'landscape' ? 'landscape' : 'portrait';
+  try { localStorage.setItem('inactiveOrientation', inactivePrintOpts.orientation); } catch (_) {}
+  inactiveRefreshPrintSummary();
+}
+
+function onInactiveDensityChange(v) {
+  if (v === 'high') {
+    inactivePrintOpts.fontSize = MML_DENSITY_FONT;
+  } else {
+    inactivePrintOpts.fontSize = 12;
+  }
+  mmlPrintOpts.fontSize = inactivePrintOpts.fontSize;
+  try {
+    localStorage.setItem('mmlFontSize', String(inactivePrintOpts.fontSize));
+  } catch (_) {}
+  inactiveRefreshPrintSummary();
+  inactiveRefreshPDFButtons();
+}
+
+async function loadInactivePrinters() {
+  const sel = document.getElementById('inactivePrinterSel');
+  if (!sel) return;
+  try {
+    if (typeof window.api?.getPrinters !== 'function') {
+      sel.innerHTML = '<option value="">System default (direct list unavailable)</option>';
+      return;
+    }
+    const res = await window.api.getPrinters();
+    if (!res?.success || !res.printers?.length) {
+      sel.innerHTML = '<option value="">System default (none listed)</option>';
+      return;
+    }
+    sel.innerHTML = res.printers.map(p =>
+      `<option value="${escapeHtml(p.name)}"${p.isDefault ? ' selected' : ''}>${escapeHtml(p.displayName || p.name)}${p.isDefault ? ' (default)' : ''}</option>`
+    ).join('');
+    inactivePrintOpts.printer = sel.value || '';
+    sel.onchange = () => { inactivePrintOpts.printer = sel.value; };
+  } catch (_) {
+    sel.innerHTML = '<option value="">System default (list failed)</option>';
+  }
+}
+
+async function previewInactivePrint() {
+  if (!reportData || reportData.length === 0) { showToast('No data to preview', 'warning'); return; }
+  showLoading();
+  try {
+    const logo = await getPrintLogo();
+    const html = generateMMLHTML(logo, {
+      paper: inactivePrintOpts.paper,
+      orientation: inactivePrintOpts.orientation,
+      fontSize: inactivePrintOpts.fontSize,
+      data: reportData,
+      title: 'Inactive Members',
+      periodLabel: 'Inactive Accounts',
+      isAll: true,
+      infoLeft: 'ACCOUNT STATUS : INACTIVE',
+      infoRight: 'All Inactive Members',
+      showDiedReference: false
+    });
+    const printWin = window.open('', '_blank');
+    if (!printWin) { showToast('Popup blocked. Please allow popups, then try again.', 'error'); return; }
+    printWin.document.write(html);
+    printWin.document.close();
+    // No auto-print: staff reviews layout/paper, then prints (Ctrl+P) if OK.
+  } catch (e) { showToast('Preview failed: ' + e.message, 'error'); }
+  hideLoading();
+}
+
+async function silentInactivePrint() {
+  if (!reportData || reportData.length === 0) { showToast('No data to print', 'warning'); return; }
+  if (typeof window.api?.silentPrint !== 'function') {
+    showToast('Silent printing is unavailable in this build — use Print (dialog).', 'warning');
+    return;
+  }
+  const printer = document.getElementById('inactivePrinterSel')?.value || inactivePrintOpts.printer || '';
+  if (!printer) { showToast('No printer selected for silent print.', 'warning'); return; }
+  const def = MML_PAPER_SIZES[inactivePrintOpts.paper] || MML_PAPER_SIZES.long;
+  showLoading();
+  try {
+    const logo = await getPrintLogo();
+    const html = generateMMLHTML(logo, {
+      paper: inactivePrintOpts.paper,
+      orientation: inactivePrintOpts.orientation,
+      fontSize: inactivePrintOpts.fontSize,
+      data: await fetchInactiveMembersForPrint(),
+      title: 'Inactive Members',
+      periodLabel: 'Inactive Accounts',
+      isAll: true,
+      infoLeft: 'ACCOUNT STATUS : INACTIVE',
+      infoRight: 'All Inactive Members',
+      showDiedReference: false
+    });
+    const res = await window.api.silentPrint(html, {
+      deviceName: printer,
+      widthMicrons: Math.round(def.widthMm * 1000),
+      heightMicrons: Math.round(def.heightMm * 1000),
+      landscape: inactivePrintOpts.orientation === 'landscape'
+    });
+    if (!res?.success) {
+      showToast('Silent print failed: ' + (res?.error || 'unknown error') + '. Try another size or Print (dialog).', 'error');
+      return;
+    }
+    closeInactivePrintOptions();
+    showToast('Sent to printer: ' + printer);
+  } catch (e) { showToast('Silent print failed: ' + e.message + '. Try another size or Print (dialog).', 'error'); }
   hideLoading();
 }
 
@@ -2760,7 +3195,7 @@ function exportRFRCSV() {
       m.district,
       m.Barangay,
       m.SalesCoordinator,
-      m.membership_status,
+      formatReportMembership(m.membership_status, m.honorary_years_completed),
       formatDate(m.registration_date),
       formatDate(m.renewal_date),
       m.days_remaining >= 0 ? m.days_remaining : 'Expired',
@@ -2772,7 +3207,7 @@ function exportRFRCSV() {
       m.remarks
     ].map(csvCell).join(','));
   });
-  const blob = new Blob([csv.join('\n')], { type: 'text/csv' });
+  const blob = new Blob(['\uFEFF', csv.join('\n')], { type: 'text/csv' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -2793,7 +3228,7 @@ async function exportRFRExcel() {
       'District': m.district || '',
       'Barangay': m.Barangay || '',
       'Sales Coordinator': m.SalesCoordinator || '',
-      'Membership Status': m.membership_status || '',
+      'Membership Status': formatReportMembership(m.membership_status, m.honorary_years_completed),
       'Registration Date': formatDate(m.registration_date),
       'Renewal Date': formatDate(m.renewal_date),
       'Days Remaining': m.days_remaining >= 0 ? m.days_remaining : 'Expired',
@@ -2838,7 +3273,7 @@ function generateRFRHTML(logoUrl, orientation) {
       <td>${escapeHtml(m.district || '')}</td>
       <td>${escapeHtml(m.Barangay || '')}</td>
       <td>${escapeHtml(m.SalesCoordinator || '')}</td>
-      <td>${escapeHtml(m.membership_status || '')}</td>
+      <td>${escapeHtml(formatReportMembership(m.membership_status, m.honorary_years_completed))}</td>
       <td class="c">${formatDate(m.registration_date)}</td>
       <td class="c">${formatDate(m.renewal_date)}</td>
       <td class="c ${days <= 30 ? 'text-danger' : days <= 60 ? 'text-warning' : ''}">${days >= 0 ? days : 'Expired'}</td>
@@ -2855,6 +3290,9 @@ function generateRFRHTML(logoUrl, orientation) {
   const pageSize = isLandscape ? 'Legal landscape' : 'A4 portrait';
   const fontSize = '12pt';
   const headerFontSize = '12pt';
+  // 16 columns cannot use auto layout at 12pt without clipping the right side;
+  // fixed percentage widths wrap long values and keep the table on the page.
+  const rfrColWidths = ['2.5%', '6.5%', '11.5%', '4.5%', '5.5%', '8%', '10.5%', '6.5%', '6.5%', '3.5%', '6%', '5%', '5.5%', '5.5%', '5.5%', '7%'];
 
   const logoHtml = logoUrl ? `<img src="${logoUrl}" style="height:55px;width:auto;display:block;margin:0 auto 6px">` : '';
 
@@ -2882,9 +3320,9 @@ function generateRFRHTML(logoUrl, orientation) {
   .report-title h1 { font-size: 12pt; font-weight: 700; text-transform: uppercase; color: #000; letter-spacing: 0.5px; }
   .report-title h2 { font-size: 12pt; font-weight: 600; color: #333; margin-top: 2px; }
   .report-meta { display: flex; justify-content: space-between; font-size: 12pt; color: #555; margin-bottom: 6px; padding: 3px 0; border-bottom: 1px solid #ccc; }
-  table { width: 100%; border-collapse: collapse; font-size: 12pt; }
-  th { background: #1e1e1e; color: #fff; padding: 5px 4px; font-weight: 700; font-size: 12pt; text-align: center; border: 0.5px solid #333; text-transform: uppercase; letter-spacing: 0.2px; }
-  td { padding: 3px 4px; border: 0.5px solid #999; vertical-align: middle; font-size: 12pt; }
+  table { width: 100%; border-collapse: collapse; font-size: 12pt; table-layout: fixed; }
+  th { background: #1e1e1e; color: #fff; padding: 5px 4px; font-weight: 700; font-size: 12pt; text-align: center; border: 0.5px solid #333; text-transform: uppercase; letter-spacing: 0.2px; overflow-wrap: anywhere; }
+  td { padding: 3px 4px; border: 0.5px solid #999; vertical-align: middle; font-size: 12pt; white-space: normal; overflow-wrap: anywhere; word-wrap: break-word; }
   tr:nth-child(even) td { background: #f9f9f9; }
   .c { text-align: center; }
   .r { text-align: right; padding-right: 6px; }
@@ -2914,24 +3352,25 @@ function generateRFRHTML(logoUrl, orientation) {
   <span>Generated On: ${genDate} ${genTime}</span>
 </div>
 <table>
+  <colgroup>${rfrColWidths.map(w => `<col style="width:${w}">`).join('')}</colgroup>
   <thead>
     <tr>
-      <th style="width:30px">No.</th>
+      <th>No.</th>
       <th>Member ID</th>
       <th>Member Name</th>
       <th>District</th>
       <th>Barangay</th>
       <th>Sales Coordinator</th>
       <th>Membership Status</th>
-      <th style="width:70px">Registration Date</th>
-      <th style="width:70px">Renewal Date</th>
-      <th style="width:50px">Days</th>
-      <th style="width:80px">Current MSC Balance</th>
-      <th style="width:70px">Required MSC</th>
-      <th style="width:80px">Balance Shortage</th>
-      <th style="width:90px">Last Deposit</th>
+      <th>Registration Date</th>
+      <th>Renewal Date</th>
+      <th>Days</th>
+      <th>Current MSC Balance</th>
+      <th>Required MSC</th>
+      <th>Balance Shortage</th>
+      <th>Last Deposit</th>
       <th>Contact Number</th>
-      <th style="width:90px">Remarks</th>
+      <th>Remarks</th>
     </tr>
   </thead>
   <tbody>${rows}</tbody>
@@ -3004,7 +3443,7 @@ async function exportDFMPrint() {
 
 function exportDFMCSV() {
   if (!reportData || reportData.length === 0) { showToast('No data to export', 'warning'); return; }
-  const headers = ['No.','Member ID','Member Name','District','Barangay','Sales Coordinator','Current MSC Balance','Required MSC','Balance Shortage','Last Deposit Date','Contact Number','Remarks'];
+  const headers = ['No.','Member ID','Member Name','District','Current MSC Balance','Required MSC','Balance Shortage','Last Deposit Date','Contact Number','Membership','Remarks'];
   const csv = [headers.join(',')];
   reportData.forEach((m, idx) => {
     const balance = parseFloat(m.computed_balance) || 0;
@@ -3014,17 +3453,16 @@ function exportDFMCSV() {
       m.af_no,
       m.full_name,
       m.district,
-      m.Barangay,
-      m.SalesCoordinator,
       balance.toFixed(2),
       (m.required_msc || 100).toFixed(2),
       shortage.toFixed(2),
       m.last_deposit_date ? formatDate(m.last_deposit_date) : '-',
       m.contact_no,
+      formatReportMembership(m.membership_status, m.honorary_years_completed),
       m.remarks
     ].map(csvCell).join(','));
   });
-  const blob = new Blob([csv.join('\n')], { type: 'text/csv' });
+  const blob = new Blob(['\uFEFF', csv.join('\n')], { type: 'text/csv' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -3043,13 +3481,12 @@ async function exportDFMExcel() {
       'Member ID': m.af_no || '',
       'Member Name': m.full_name || '',
       'District': m.district || '',
-      'Barangay': m.Barangay || '',
-      'Sales Coordinator': m.SalesCoordinator || '',
       'Current MSC Balance': parseFloat(m.computed_balance) || 0,
       'Required MSC': m.required_msc || 100,
       'Balance Shortage': parseFloat(m.balance_shortage) || 0,
       'Last Deposit Date': m.last_deposit_date ? formatDate(m.last_deposit_date) : '',
       'Contact Number': m.contact_no || '',
+      'Membership': formatReportMembership(m.membership_status, m.honorary_years_completed),
       'Remarks': m.remarks || ''
     }));
     const result = await window.api.exportExcel(exportData, `DueForMSC_${fmtLocalDate()}.xlsx`);
@@ -3083,69 +3520,211 @@ function generateDFMHTML(logoUrl, orientation) {
       <td>${escapeHtml(m.af_no || '')}</td>
       <td>${escapeHtml(m.full_name || '')}</td>
       <td>${escapeHtml(m.district || '')}</td>
-      <td>${escapeHtml(m.Barangay || '')}</td>
-      <td>${escapeHtml(m.SalesCoordinator || '')}</td>
       <td class="r">${formatCurrency(balance)}</td>
       <td class="r">${formatCurrency(m.required_msc || 100)}</td>
-      <td class="r text-danger">${formatCurrency(shortage)}</td>
+      <td class="r">${formatCurrency(shortage)}</td>
       <td class="c">${m.last_deposit_date ? formatDate(m.last_deposit_date) : '-'}</td>
       <td>${escapeHtml(m.contact_no || '')}</td>
-      <td><span class="badge badge-red">${escapeHtml(m.remarks || 'Subscription')}</span></td>
+      <td class="c">${escapeHtml(formatReportMembership(m.membership_status, m.honorary_years_completed))}</td>
+      <td>${escapeHtml(m.remarks || 'Subscription')}</td>
     </tr>`;
   }).join('');
 
   const isLandscape = orientation === 'landscape';
   const pageSize = isLandscape ? 'Legal landscape' : 'A4 portrait';
-  const fontSize = '12pt';
-  const headerFontSize = '12pt';
+  const dfmColWidths = ['3.5%', '8%', '19%', '7%', '9%', '8%', '8%', '10%', '8%', '8%', '11.5%'];
+  const fontSize = '7.5pt';
+  const headerFontSize = '8.5pt';
 
-  const logoHtml = logoUrl ? `<img src="${logoUrl}" style="height:55px;width:auto;display:block;margin:0 auto 6px">` : '';
+  const logoHtml = logoUrl ? `<img class="logo-img" src="${logoUrl}">` : '';
 
   return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Due for MSC</title>
 <style>
-  @page { size: ${pageSize}; margin: 12.7mm;
-    @bottom-center { content: "Page " counter(page) " of " counter(pages); font-size: 12pt; color: #888; font-family: 'Times New Roman', Times, serif; }
+  @page {
+    size: ${pageSize};
+    margin: 8mm;
+    @bottom-center {
+      content: "Page " counter(page);
+      font-size: 8pt;
+      color: #555;
+      font-family: 'Times New Roman', Times, serif;
+    }
   }
   @media print {
-    html, body { width: 100%; }
-    thead { display: table-header-group; }
-    tfoot { display: table-footer-group; }
-    .no-print { display: none; }
-    .page-break { page-break-before: always; }
-    tr { page-break-inside: avoid; }
+    html, body {
+      width: 100%;
+      margin: 0;
+      padding: 0;
+    }
+    thead {
+      display: table-header-group;
+    }
+    tfoot {
+      display: table-footer-group;
+    }
+    tr {
+      page-break-inside: avoid;
+    }
+    .no-print {
+      display: none;
+    }
+    .page-break {
+      page-break-before: always;
+    }
   }
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { font-family: 'Times New Roman', Times, serif; font-size: 12pt; line-height: 1.35; color: #1e1e1e; }
-  .report-header { text-align: center; margin-bottom: 8px; padding-bottom: 6px; }
-  .report-header .org-name { font-size: 12pt; font-weight: 800; letter-spacing: 1.5px; color: #000; text-transform: uppercase; }
-  .report-header .org-address { font-size: 12pt; color: #444; margin-top: 2px; }
-  .report-header .sec-reg { font-size: 12pt; color: #555; margin-top: 1px; }
-  .report-title { text-align: center; margin: 4px 0; }
-  .report-title h1 { font-size: 12pt; font-weight: 700; text-transform: uppercase; color: #000; letter-spacing: 0.5px; }
-  .report-title h2 { font-size: 12pt; font-weight: 600; color: #333; margin-top: 2px; }
-  .report-meta { display: flex; justify-content: space-between; font-size: 12pt; color: #555; margin-bottom: 6px; padding: 3px 0; border-bottom: 1px solid #ccc; }
-  table { width: 100%; border-collapse: collapse; font-size: 12pt; }
-  th { background: #1e1e1e; color: #fff; padding: 5px 4px; font-weight: 700; font-size: 12pt; text-align: center; border: 0.5px solid #333; text-transform: uppercase; letter-spacing: 0.2px; }
-  td { padding: 3px 4px; border: 0.5px solid #999; vertical-align: middle; font-size: 12pt; }
-  tr:nth-child(even) td { background: #f9f9f9; }
-  .c { text-align: center; }
-  .r { text-align: right; padding-right: 6px; }
-  .text-danger { color: #dc2626; font-weight: 600; }
-  .badge { padding: 2px 6px; border-radius: 4px; font-size: 12pt; font-weight: 600; text-transform: uppercase; }
-  .badge-red { background: #fecaca; color: #b91c1c; }
-  .report-footer { margin-top: 16px; padding-top: 8px; }
-  .report-footer .signature-area { display: flex; justify-content: space-between; margin-top: 20px; padding: 0 10px; }
-  .report-footer .signature-box { text-align: center; min-width: 180px; }
-  .report-footer .signature-box .line { width: 100%; border-top: 1px solid #000; margin-top: 36px; }
-  .report-footer .signature-box .label { font-size: 12pt; color: #333; margin-top: 4px; font-weight: 600; }
-  .footer-note { text-align: center; font-size: 12pt; color: #999; margin-top: 10px; }
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  body {
+    font-family: 'Times New Roman', Times, serif;
+    font-size: ${fontSize};
+    line-height: 1.25;
+    color: #000;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .header-row {
+    text-align: center;
+    margin-bottom: 4px;
+  }
+  .header-inner {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+  }
+  .header-left {
+    width: 38px;
+    flex-shrink: 0;
+  }
+  .logo-img {
+    width: 32px;
+    height: auto;
+    display: block;
+  }
+  .header-center {
+    text-align: center;
+  }
+  .org-name {
+    font-size: ${headerFontSize};
+    font-weight: 700;
+    color: #000;
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+    line-height: 1.15;
+  }
+  .org-address,
+  .sec-reg {
+    font-size: ${headerFontSize};
+    color: #000;
+    margin-top: 1px;
+  }
+  .report-title {
+    text-align: center;
+    margin: 4px 0 2px 0;
+  }
+  .report-title h1 {
+    font-size: ${headerFontSize};
+    font-weight: 700;
+    color: #000;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+  }
+  .report-title h2 {
+    font-size: ${fontSize};
+    font-weight: 700;
+    color: #000;
+    margin-top: 2px;
+  }
+  .report-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: ${fontSize};
+    font-weight: 700;
+    color: #000;
+    margin: 2px 0 2px 0;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: ${fontSize};
+  }
+  thead th {
+    font-weight: 700;
+    font-size: ${headerFontSize};
+    padding: 2px 3px;
+    border: 1px solid #000;
+    text-align: center;
+    vertical-align: middle;
+    color: #000;
+    background: #fff;
+    white-space: normal;
+    line-height: 1.15;
+  }
+  tbody td {
+    padding: 2px 3px;
+    border: 1px solid #000;
+    vertical-align: middle;
+    color: #000;
+    font-size: ${fontSize};
+    line-height: 1.2;
+    white-space: normal;
+    overflow-wrap: break-word;
+    word-wrap: break-word;
+  }
+  td.c {
+    text-align: center;
+  }
+  td.r {
+    text-align: right;
+    padding-right: 4px;
+  }
+  .report-footer {
+    margin-top: 8px;
+    padding-top: 4px;
+    border-top: 1px solid #000;
+  }
+  .report-footer .signature-area {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 10px;
+    padding: 0 8px;
+  }
+  .report-footer .signature-box {
+    text-align: center;
+    min-width: 150px;
+  }
+  .report-footer .signature-box .line {
+    width: 100%;
+    border-top: 1px solid #000;
+    margin-top: 18px;
+  }
+  .report-footer .signature-box .label {
+    font-size: ${fontSize};
+    color: #000;
+    margin-top: 2px;
+    font-weight: 700;
+  }
+  .footer-note {
+    text-align: center;
+    font-size: ${fontSize};
+    color: #000;
+    margin-top: 5px;
+  }
 </style></head><body>
-<div class="report-header">
-  ${logoHtml}
-  <div class="org-name">GoldenHope Damayan Association and Support Inc.</div>
-  <div class="org-address">Population, Manukan, Zamboanga del Norte, Philippines</div>
-  <div class="sec-reg">SEC Registration No.: ${ORG_SEC_REG_NO}</div>
+<div class="header-row">
+  <div class="header-inner">
+    ${logoHtml ? `<div class="header-left">${logoHtml}</div>` : ''}
+    <div class="header-center">
+      <div class="org-name">GoldenHope Damayan Association and Support Inc.</div>
+      <div class="org-address">Poblacion, Manukan, Zamboanga del Norte</div>
+      <div class="sec-reg">SEC REG. NO. ${ORG_SEC_REG_NO}</div>
+    </div>
+  </div>
 </div>
 <div class="report-title">
   <h1>Subscription (Due for MSC)</h1>
@@ -3156,20 +3735,20 @@ function generateDFMHTML(logoUrl, orientation) {
   <span>Generated On: ${genDate} ${genTime}</span>
 </div>
 <table>
+  <colgroup>${dfmColWidths.map(w => `<col style="width:${w}">`).join('')}</colgroup>
   <thead>
     <tr>
-      <th style="width:30px">No.</th>
+      <th>No.</th>
       <th>Member ID</th>
       <th>Member Name</th>
       <th>District</th>
-      <th>Barangay</th>
-      <th>Sales Coordinator</th>
-      <th style="width:100px">Current MSC Balance</th>
-      <th style="width:90px">Required MSC</th>
-      <th style="width:90px">Balance Shortage</th>
-      <th style="width:110px">Last Deposit Date</th>
+      <th>Current MSC Balance</th>
+      <th>Required MSC</th>
+      <th>Balance Shortage</th>
+      <th>Last Deposit Date</th>
       <th>Contact Number</th>
-      <th style="width:90px">Remarks</th>
+      <th>Membership</th>
+      <th>Remarks</th>
     </tr>
   </thead>
   <tbody>${rows}</tbody>

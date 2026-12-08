@@ -130,6 +130,56 @@ function statusBadge(status) {
   return `<span class="badge ${map[status] || 'badge-active'}">${escapeHtml(status)}</span>`;
 }
 
+// Honorary members always display at least 1/10. The registration year is
+// shown as year 1 even though only annual renewal payments advance the real
+// counter; the stored honorary_years_completed value is left untouched.
+function honoraryDisplayYears(years) {
+  const n = parseInt(years, 10);
+  if (!Number.isFinite(n)) return 1;
+  return Math.min(10, Math.max(1, n));
+}
+
+// Single plain-text Membership value for report tables and exports. The
+// classification is preserved; the existing Honorary X/10 progress is shown
+// in the same cell. Regular members have no applicable 1/10 value.
+// Progress is based on actual member records (honorary_years_completed,
+// kept in sync with member_renewals transaction history). Minimum valid
+// displayed progress is 1/10; 0/10 is never shown. Missing/inconsistent
+// records are validated against renewal history when available.
+function formatMembershipProgress(status, honoraryYears, renewalCount) {
+  const classification = String(status || 'Regular').trim() || 'Regular';
+  if (classification === 'Honorary') {
+    const raw = honoraryYears;
+    const hasRecord = raw !== null && raw !== undefined && raw !== '' && Number.isFinite(Number(raw));
+    const hasRenewalCount = renewalCount !== null && renewalCount !== undefined && renewalCount !== '' && Number.isFinite(Number(renewalCount));
+    const rc = hasRenewalCount ? Math.max(0, parseInt(renewalCount, 10)) : null;
+    let years = null;
+
+    if (hasRecord) {
+      years = parseInt(raw, 10);
+      if (!Number.isFinite(years)) years = null;
+      if (years !== null && rc !== null && years < rc) {
+        // Validate against actual transaction history: never under-report renewals.
+        years = rc;
+      }
+      if (years !== null && years < 1) {
+        // 0/inconsistent stored value: validate before applying baseline.
+        // Registration baseline is 1/10 for a registered Honorary member record;
+        // if renewal history exists, use it.
+        years = (rc !== null && rc > 0) ? rc : 1;
+      }
+    } else if (rc !== null) {
+      // No stored progress field, but we have transaction-history evidence.
+      years = rc > 0 ? rc : null;
+    }
+
+    if (years === null || !Number.isFinite(years)) return `${classification} \u2013 N/A`;
+    years = Math.min(10, Math.max(1, years));
+    return `${classification} \u2013 ${years}/10`;
+  }
+  return `${classification} \u2013 N/A`;
+}
+
 function roleBadge(role) {
   const adminRoles = ['Admin', 'Branch Manager'];
   const staffRoles = ['Encoder', 'Branch Staff'];

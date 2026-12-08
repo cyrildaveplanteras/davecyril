@@ -2,6 +2,7 @@
 // Applies the definitive schema (src/js/pg-schema.js) then runs idempotent
 // data migrations in PostgreSQL dialect. Replaces the old MySQL bootstrap block.
 const { applySchema } = require('./pg-schema');
+const BusinessRules = require('./business-rules');
 
 async function seedUsers(pool) {
   const [existing] = await pool.execute('SELECT COUNT(*) as cnt FROM "users"');
@@ -26,26 +27,6 @@ async function backfillRenewalDates(pool) {
   await pool.execute(
     "UPDATE members SET renewal_date = registration_date + INTERVAL '1 year' WHERE renewal_date IS NULL AND registration_date IS NOT NULL"
   );
-}
-
-async function autoCorrectHonoraryYears(pool) {
-  const [correction] = await pool.execute(
-    `UPDATE members m
-     SET honorary_years_completed = COALESCE(rc.cnt, 0)
-     FROM (
-       SELECT rd."MemberId", COUNT(*) as cnt
-       FROM remittance_details rd
-       JOIN remittances rmt ON rd."RemittanceId" = rmt."Id"
-       WHERE rmt."Status" = 'Completed' AND (rd."MF" = 250 OR rd."MF" = 350)
-       GROUP BY rd."MemberId"
-     ) rc
-     WHERE m."Id" = rc."MemberId"
-       AND m.membership_status = 'Honorary' AND m.member_status = 'Active'
-       AND m.honorary_years_completed != COALESCE(rc.cnt, 0)`
-  );
-  if (correction.affectedRows > 0) {
-    console.log(`Auto-corrected ${correction.affectedRows} Honorary member(s) honorary_years_completed`);
-  }
 }
 
 async function cleanupDraftRemittances(pool) {
@@ -232,6 +213,7 @@ async function ensureMembersColumns(pool) {
     ['province_id', 'INTEGER DEFAULT 1'],
     ['municipality_id', 'INTEGER'],
     ['barangay_id', 'INTEGER'],
+    ['sitio', 'VARCHAR(50) DEFAULT \'\''],
     ['house_no', 'VARCHAR(50) DEFAULT \'\''],
     ['street', 'TEXT'],
     ['complete_address', 'TEXT'],
@@ -247,6 +229,9 @@ async function ensureMembersColumns(pool) {
     ['sales_coordinator_id', 'INTEGER'],
     ['branch_id', 'INTEGER'],
     ['member_status', 'VARCHAR(50) DEFAULT \'Active\''],
+    ['mf_locked', 'BOOLEAN DEFAULT FALSE'],
+    ['mf_locked_amount', 'NUMERIC(10,2)'],
+    ['mf_locked_at', 'DATE'],
     ['"Notes"', 'TEXT'],
   ];
   let added = 0;
@@ -261,12 +246,153 @@ async function ensureMembersColumns(pool) {
   if (added > 0) console.log(`ensureMembersColumns: verified ${columns.length} member columns`);
 }
 
+// Format a DATE value as YYYY-MM-DD using local calendar parts. DATE columns
+// are returned as strings by the pg type parser, but tolerate Date objects too.
+function toYmd(value) {
+  if (!value) return null;
+  if (value instanceof Date) {
+    const y = value.getFullYear();
+    const m = String(value.getMonth() + 1).padStart(2, '0');
+    const d = String(value.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  return String(value).slice(0, 10);
+}
+
+function laterDate(a, b) {
+  const da = toYmd(a);
+  const db = toYmd(b);
+  if (!da) return db;
+  if (!db) return da;
+  return da >= db ? da : db;
+}
+
+// One-time backfill of the membership-fee lock for existing members.
+// Reconstructs genuine renewals from completed qualifying-MF remittances using
+// the same rules as the live renewal handler (initial registration fee within
+// INITIAL_MF_GRACE_DAYS is excluded), then locks the MF at the 1st renewal.
+// The 2nd renewal is therefore already locked and must reuse that amount.
+// The app_settings marker is only written after a successful commit, so an
+// interrupted run is retried on the next launch.
+//
+// v2: remittances 1-10 are the initial registration batch. When a member has a
+// pre-batch payment, that batch already accounts for the registration fee, so
+// the 90-day grace must NOT be applied again to their first post-batch payment
+// (doing so skipped a genuine renewal and left members with two real renewals
+// unlocked). Members with no pre-batch payment still get the normal grace.
+//
+// v3: lock after the 1st genuine renewal (not the 2nd). Existing locks created
+// by the earlier rule are re-derived from the first ledger row so the stored
+// amount/date match the new rule. Members with no ledger row keep any lock they
+// already have, preserving permanence after a remittance deletion.
+async function backfillMemberRenewals(pool) {
+  const markerKey = 'mf_lock_backfill_v3';
+  const [marker] = await pool.execute(
+    'SELECT "SettingValue" FROM app_settings WHERE "SettingKey" = ?',
+    [markerKey]
+  );
+  if (marker.length > 0 && marker[0].SettingValue === 'done') return;
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [payments] = await conn.execute(
+      `SELECT m."Id" AS member_id, m.registration_date, m."CreatedAt" AS created_at,
+              rd."Id" AS detail_id, rd."RemittanceId" AS remittance_id, rd."MF" AS mf,
+              r."DateDeposit" AS deposit_date
+       FROM members m
+       JOIN remittance_details rd ON rd."MemberId" = m."Id"
+       JOIN remittances r ON r."Id" = rd."RemittanceId"
+       WHERE r."Status" = 'Completed' AND rd."MF" IN (?, ?)
+       ORDER BY m."Id", r."DateDeposit", r."Id", rd."Id"`,
+      [BusinessRules.RULES.MF_DEFAULT, BusinessRules.RULES.MF_ALT]
+    );
+
+    const byMember = new Map();
+    for (const p of payments) {
+      if (p.member_id == null) continue;
+      if (!byMember.has(p.member_id)) {
+        byMember.set(p.member_id, {
+          registration: p.registration_date,
+          created: p.created_at,
+          payments: []
+        });
+      }
+      byMember.get(p.member_id).payments.push({
+        remittanceId: Number(p.remittance_id),
+        detailId: p.detail_id,
+        mf: Number(p.mf),
+        date: toYmd(p.deposit_date)
+      });
+    }
+
+    let inserted = 0;
+    for (const [memberId, info] of byMember) {
+      // Remittances 1-10 are the initial registration batch. If the member was
+      // part of that batch, the registration fee is already excluded from the
+      // renewal candidates; applying the grace window again would drop their
+      // first genuine renewal. Otherwise anchor on the later of registration
+      // and record creation (backdated/imported records).
+      const initialBatch = info.payments.some(p => p.remittanceId < 11);
+      const candidates = info.payments.filter(p => p.remittanceId >= 11);
+      const anchor = initialBatch ? null : laterDate(info.registration, info.created);
+      const renewals = BusinessRules.classifyRenewalPayments(candidates, anchor);
+      for (const rn of renewals) {
+        const [ins] = await conn.execute(
+          `INSERT INTO member_renewals (member_id, remittance_id, remittance_detail_id, mf, renewed_at)
+           VALUES (?,?,?,?,?) ON CONFLICT (member_id, remittance_id) DO NOTHING`,
+          [memberId, rn.remittanceId, rn.detailId, rn.mf, toYmd(rn.date)]
+        );
+        inserted += ins.affectedRows || 0;
+      }
+    }
+
+    // One bulk pass locks (or re-derives) every member from their first genuine
+    // renewal. Members with no ledger row are untouched, so a lock survives
+    // deletion of the original remittance.
+    const [lockResult] = await conn.execute(
+      `UPDATE members m
+       SET membership_fee = first.mf,
+           mf_locked = TRUE,
+           mf_locked_amount = first.mf,
+           mf_locked_at = first.renewed_at
+       FROM (
+         SELECT DISTINCT ON (member_id) member_id, mf, renewed_at
+         FROM member_renewals
+         ORDER BY member_id, renewed_at ASC, id ASC
+       ) first
+       WHERE m."Id" = first.member_id
+         AND (
+           m.mf_locked IS NULL OR m.mf_locked = FALSE
+           OR m.mf_locked_amount IS DISTINCT FROM first.mf
+           OR m.mf_locked_at IS DISTINCT FROM first.renewed_at
+         )`
+    );
+    const locked = lockResult.affectedRows || 0;
+
+    await conn.execute(
+      'INSERT INTO app_settings ("SettingKey", "SettingValue") VALUES (?,?) ON CONFLICT ("SettingKey") DO UPDATE SET "SettingValue" = EXCLUDED."SettingValue"',
+      [markerKey, 'done']
+    );
+    await conn.commit();
+    if (inserted > 0 || locked > 0) {
+      console.log(`MF lock backfill: recorded ${inserted} renewal(s), locked ${locked} member(s)`);
+    }
+  } catch (e) {
+    await conn.rollback();
+    // Startup must not fail because of the backfill; retry on the next launch.
+    console.error('MF lock backfill failed:', e.message);
+  } finally {
+    conn.release();
+  }
+}
+
 async function runMigrations(pool) {
   await applySchema(pool);
   await ensureMembersColumns(pool);
+  await backfillMemberRenewals(pool);
   await seedUsers(pool);
   await backfillRenewalDates(pool);
-  await autoCorrectHonoraryYears(pool);
   await cleanupDraftRemittances(pool);
   await fixCommissionValues(pool);
   await fixOrphanCommissions(pool);
@@ -278,4 +404,4 @@ async function runMigrations(pool) {
   await reconcileMemberAddresses(pool);
 }
 
-module.exports = { runMigrations };
+module.exports = { runMigrations, backfillMemberRenewals };

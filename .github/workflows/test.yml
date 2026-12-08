@@ -31,6 +31,7 @@ jobs:
       - name: Unit + regression tests
         run: |
           node scripts/test-business-rules.js
+          node scripts/test-mf-lock.js
           node scripts/test-security-regressions.js
 
       - name: Package (unsigned test build)

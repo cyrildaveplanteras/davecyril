@@ -329,10 +329,16 @@ class Connection {
 // database objects were dropped/recreated and any in-flight connections should
 // be discarded rather than reused.
 function resetPool() {
-  if (pool) {
-    try { pool.end(); } catch (_) { /* already closing */ }
-  }
+  if (!pool) return;
+  const closing = pool;
   pool = null;
+  try {
+    const result = closing.end();
+    // end() rejects when the pool was already ended (e.g. restore path ends
+    // the live pool first and then calls resetPool). Swallow that rejection so
+    // it never surfaces as an unhandled promise rejection.
+    if (result && typeof result.catch === 'function') result.catch(() => { /* already ended */ });
+  } catch (_) { /* already closing */ }
 }
 
 module.exports = { getPool, resetPool, ensureDatabase, Connection, convertPlaceholders };

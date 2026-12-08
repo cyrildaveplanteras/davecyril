@@ -58,6 +58,8 @@ contextBridge.exposeInMainWorld('api', {
   // SOA
   getSOA: (memberId) => ipcRenderer.invoke('soa:get', { memberId }),
   getSOATransactions: (memberId, opts) => ipcRenderer.invoke('soa:transactions', { memberId, ...opts }),
+  getSOADeathDeductions: (memberId) => ipcRenderer.invoke('soa:death-deductions', { memberId }),
+  getSOADeathDeductionMonthly: (memberId, year) => ipcRenderer.invoke('soa:death-deduction-monthly', { memberId, year }),
 
   // Reports
   getReport: (type, params) => ipcRenderer.invoke('reports:get', { type, params }),
@@ -155,6 +157,13 @@ contextBridge.exposeInMainWorld('api', {
   getMunicipalities: (provinceId) => ipcRenderer.invoke('address:getMunicipalities', { provinceId }),
   getBarangays: (municipalityId) => ipcRenderer.invoke('address:getBarangays', { municipalityId }),
   getAllBarangays: () => ipcRenderer.invoke('address:getAllBarangays'),
+
+  // Members by Region filter
+  getMemberRegions: () => ipcRenderer.invoke('members:region-list'),
+  getMemberMunicipalities: (regionId) => ipcRenderer.invoke('members:municipality-list', { regionId }),
+  getMemberBarangays: (municipalityId) => ipcRenderer.invoke('members:barangay-list', { municipalityId }),
+  getMemberFilteredList: (opts) => ipcRenderer.invoke('members:filtered-list', opts || {}),
+  getMemberFilteredCount: (opts) => ipcRenderer.invoke('members:filtered-count', opts || {}),
 
   // Dashboard auto-refresh
   onMembersDataChanged: (callback) => {
