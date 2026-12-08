@@ -89,7 +89,12 @@ contextBridge.exposeInMainWorld('api', {
   printToPDF: (html, filename) => ipcRenderer.invoke('export:printToPDF', { html, filename }),
   exportPrintToPDFLandscape: (html, filename) => ipcRenderer.invoke('export:printToPDFLandscape', { html, filename }),
   exportPrintToPDFPortrait: (html, filename) => ipcRenderer.invoke('export:printToPDFPortrait', { html, filename }),
+  exportPrintToPDFCustom: (html, filename, opts) => ipcRenderer.invoke('export:printToPDFCustom', { html, filename, ...(opts || {}) }),
   getLogoBase64: () => ipcRenderer.invoke('export:getLogoBase64'),
+
+  // Printing
+  getPrinters: () => ipcRenderer.invoke('reports:getPrinters'),
+  silentPrint: (html, opts) => ipcRenderer.invoke('reports:silentPrint', { html, ...(opts || {}) }),
 
   // Excel Export
   exportExcel: (data, filename) => ipcRenderer.invoke('export:excel', { data, filename }),

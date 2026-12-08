@@ -3227,13 +3227,25 @@ ipcMain.handle('reports:get', async (event, { type, params }) => {
           mmlWhere += ' AND m.membership_status = ?';
           mmlParams.push(params.membership_status);
         }
-        if (params?.month) {
-          mmlWhere += ' AND EXTRACT(MONTH FROM m.registration_date)::int = ?';
-          mmlParams.push(parseInt(params.month, 10));
+        // "ALL" (All Members) means no month/year filter. Guard against the
+        // literal 'ALL'/'' reaching parseInt (NaN) and against NaN params.
+        const mmlUseMonth = params?.month !== null && params?.month !== undefined
+          && String(params.month).trim() !== '' && String(params.month).trim().toUpperCase() !== 'ALL';
+        const mmlUseYear = params?.year !== null && params?.year !== undefined
+          && String(params.year).trim() !== '' && String(params.year).trim().toUpperCase() !== 'ALL';
+        if (mmlUseMonth) {
+          const mm = parseInt(params.month, 10);
+          if (Number.isInteger(mm) && mm >= 1 && mm <= 12) {
+            mmlWhere += ' AND EXTRACT(MONTH FROM m.registration_date)::int = ?';
+            mmlParams.push(mm);
+          }
         }
-        if (params?.year) {
-          mmlWhere += ' AND EXTRACT(YEAR FROM m.registration_date)::int = ?';
-          mmlParams.push(parseInt(params.year, 10));
+        if (mmlUseYear) {
+          const yy = parseInt(params.year, 10);
+          if (Number.isInteger(yy)) {
+            mmlWhere += ' AND EXTRACT(YEAR FROM m.registration_date)::int = ?';
+            mmlParams.push(yy);
+          }
         }
         sql = `
           SELECT m.Id, m.af_no, m.full_name, m.complete_address as address, m.district, m.membership_status,
@@ -3460,14 +3472,17 @@ ipcMain.handle('reports:get', async (event, { type, params }) => {
           const s = `%${params.search}%`;
           dfmParams.push(s, s, s);
         }
-        // Note: balance_min/balance_max filters are applied in HAVING clause using the computed expression
+        // Note: computed_balance is a SELECT alias, not a real column. Filter it
+        // in an outer WHERE (subquery) — HAVING without GROUP BY makes
+        // PostgreSQL throw: column "computed_balance" does not exist.
         sql = `
+          SELECT * FROM (
           SELECT m.Id, m.af_no, m.full_name, m.district,
                  bc.BarangayAssigned as Barangay,
                  sc.FullName as SalesCoordinator,
                  prov.name as province_name, mun.name as municipality_name, brgy.name as barangay_name,
                  (COALESCE(deposits.total_msc, 0) - COALESCE(deductions.total_ded, 0) - COALESCE(hda_ded.total_ded, 0)) as computed_balance,
-                 100 as required_msc,
+                 ${REQUIRED_MSC} as required_msc,
                  (${REQUIRED_MSC} - (COALESCE(deposits.total_msc, 0) - COALESCE(deductions.total_ded, 0) - COALESCE(hda_ded.total_ded, 0))) as balance_shortage,
                   (SELECT MAX(r.DateDeposit)
                    FROM remittance_details rd
@@ -3500,7 +3515,8 @@ ipcMain.handle('reports:get', async (event, { type, params }) => {
             GROUP BY MemberId
           ) hda_ded ON m.Id = hda_ded.MemberId
           ${dfmWhere}
-          HAVING computed_balance < ${REQUIRED_MSC}
+          ) sub
+          WHERE computed_balance < ${REQUIRED_MSC}
              ${params?.balance_min != null && params?.balance_min !== '' ? ' AND computed_balance >= ?' : ''}
              ${params?.balance_max != null && params?.balance_max !== '' ? ' AND computed_balance <= ?' : ''}
           ORDER BY computed_balance ASC`;
@@ -3514,10 +3530,20 @@ ipcMain.handle('reports:get', async (event, { type, params }) => {
     if (!sql) return { success: false, error: 'No SQL defined for report type: ' + type };
     const [rows] = await pool.execute(sql, queryParams);
     let diedMonthly = {};
-    if (type === 'member-master-list' && params?.year) {
+    if (type === 'member-master-list') {
       try {
-        const [deathRows] = await pool.execute('SELECT EXTRACT(MONTH FROM DateOfDeath)::int as m, COUNT(*) as cnt FROM death_cases WHERE EXTRACT(YEAR FROM DateOfDeath)::int = ? GROUP BY EXTRACT(MONTH FROM DateOfDeath)::int', [parseInt(params.year, 10)]);
-        deathRows.forEach(r => { diedMonthly[r.m] = r.cnt; });
+        const rawY = params?.year;
+        const useY = rawY !== null && rawY !== undefined
+          && String(rawY).trim() !== '' && String(rawY).trim().toUpperCase() !== 'ALL'
+          && Number.isInteger(parseInt(rawY, 10));
+        if (useY) {
+          const [deathRows] = await pool.execute('SELECT EXTRACT(MONTH FROM DateOfDeath)::int as m, COUNT(*) as cnt FROM death_cases WHERE EXTRACT(YEAR FROM DateOfDeath)::int = ? GROUP BY EXTRACT(MONTH FROM DateOfDeath)::int', [parseInt(rawY, 10)]);
+          deathRows.forEach(r => { diedMonthly[r.m] = r.cnt; });
+        } else {
+          // All Members mode: all-time died reference per month.
+          const [deathRows] = await pool.execute('SELECT EXTRACT(MONTH FROM DateOfDeath)::int as m, COUNT(*) as cnt FROM death_cases GROUP BY EXTRACT(MONTH FROM DateOfDeath)::int');
+          deathRows.forEach(r => { diedMonthly[r.m] = r.cnt; });
+        }
       } catch (_) {}
     }
     return { success: true, data: rows, type, diedMonthly };
@@ -4417,6 +4443,85 @@ ipcMain.handle('export:printToPDFPortrait', async (event, { html, filename }) =>
     return { success: false, error: maskSqlError(error) };
   } finally {
     if (pdfWindow) pdfWindow.close();
+  }
+});
+
+// Exact physical paper size for PDFs (e.g. Long Bond 8.5x13in, which has no
+// named Electron pageSize). Verified against Electron 43/Chromium: the
+// printToPDF `pageSize: {width,height}` micron object is REJECTED
+// ("Printing failed"), and `@page` with an orientation keyword after explicit
+// lengths is ignored (falls back to Letter). So the size MUST come from CSS
+// as `@page { size: <W>mm <H>mm; }` (pre-swapped, no keyword) with
+// preferCSSPageSize — that combination produces byte-exact page sizes.
+ipcMain.handle('export:printToPDFCustom', async (event, { html, filename }) => {
+  let pdfWindow = null;
+  try {
+    const g = authGuard(event);
+    if (!g.ok) return { success: false, error: g.error };
+    const { BrowserWindow } = require('electron');
+    pdfWindow = new BrowserWindow({
+      show: false,
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
+    });
+    await loadPdfHtmlWindow(pdfWindow, html);
+    const pdf = await pdfWindow.webContents.printToPDF({
+      printBackground: true,
+      preferCSSPageSize: true,
+      marginsType: 1
+    });
+    return { success: true, data: [...pdf], filename };
+  } catch (error) {
+    console.error('[printToPDFCustom] failed:', error && error.message);
+    return { success: false, error: (error && error.message) || 'Print failed' };
+  } finally {
+    if (pdfWindow) pdfWindow.close();
+  }
+});
+
+ipcMain.handle('reports:getPrinters', async (event) => {
+  try {
+    const g = authGuard(event);
+    if (!g.ok) return { success: false, error: g.error };
+    const printers = await event.sender.getPrintersAsync();
+    return {
+      success: true,
+      printers: (printers || []).map(p => ({ name: p.name, displayName: p.displayName || p.name, isDefault: !!p.isDefault }))
+    };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+// Silent (dialog-free) printing to a named printer. Paper-size support stays
+// driver-dependent: Electron forwards landscape/deviceName, but the document
+// CSS (@page size + margins) is what Chromium honors — printToPDF rejects
+// micron pageSize objects, so none are sent here either. The printer
+// ultimately decides. Failures return the raw error so the renderer can
+// fall back to the dialog flow.
+ipcMain.handle('reports:silentPrint', async (event, { html, deviceName, landscape }) => {
+  let printWindow = null;
+  try {
+    const g = authGuard(event);
+    if (!g.ok) return { success: false, error: g.error };
+    if (!deviceName || !String(deviceName).trim()) return { success: false, error: 'No printer selected.' };
+    const { BrowserWindow } = require('electron');
+    printWindow = new BrowserWindow({
+      show: false,
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
+    });
+    await loadPdfHtmlWindow(printWindow, html);
+    await printWindow.webContents.print({
+      silent: true,
+      printBackground: true,
+      deviceName: String(deviceName),
+      landscape: landscape === true
+    });
+    return { success: true };
+  } catch (error) {
+    console.error('[silentPrint] failed:', error && error.message);
+    return { success: false, error: (error && error.message) || 'Print failed' };
+  } finally {
+    if (printWindow) printWindow.close();
   }
 });
 

@@ -6813,6 +6813,16 @@ table tbody tr {
   background: #fff;
 }
 
+.mml-filter-group .filter-hint {
+  font-size: 11px;
+  color: var(--text-light);
+}
+
+.mml-filter-group input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .mml-filter-actions {
   display: flex;
   gap: 10px;
@@ -6821,7 +6831,94 @@ table tbody tr {
 }
 
 .mml-filter-actions .btn {
+  gap: 6px;}
+
+/* ===== MML PRINT OPTIONS MODAL ===== */
+.mml-print-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 9999;
+  padding: 16px;
+}
+.mml-print-card {
+  background: #fff;
+  border-radius: 12px;
+  width: 440px;
+  max-width: 100%;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+  overflow: hidden;
+}
+.mml-print-header {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border-light);
+}
+.mml-print-header h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.mml-print-body {
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.mml-print-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mml-print-group > label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+.mml-print-group select {
+  padding: 7px 10px;
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 13px;
+  background: var(--bg-main);
+  color: var(--text-primary);
+}
+.mml-print-radio {
+  display: flex;
+  gap: 16px;
+  font-size: 13px;
+}
+.mml-print-radio label {
+  display: flex;
+  align-items: center;
   gap: 6px;
+  cursor: pointer;
+  text-transform: none;
+  font-weight: 400;
+  color: var(--text-primary);
+}
+.mml-print-summary {
+  background: var(--bg-main);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.mml-print-note {
+  font-size: 11px;
+  color: var(--text-light);
+  line-height: 1.5;
+}
+.mml-print-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 18px 16px;
+  border-top: 1px solid var(--border-light);
 }
 
 /* ===== MML SUMMARY BAR ===== */
@@ -7017,7 +7114,10 @@ table tbody tr {
   }
 }
 
-/* ===== PRINT ===== */
+/* ===== PRINT (mandatory standards: Times 12pt, 0.5in margins) ===== */
+@page {
+  margin: 12.7mm;
+}
 @media print {
   .sidebar,
   .top-bar,
@@ -7030,6 +7130,15 @@ table tbody tr {
   th.ml-print-hide,
   td.ml-print-hide {
     display: none !important;
+  }
+  .ml-table,
+  .ml-table td,
+  .ml-table th {
+    font-family: 'Times New Roman', Times, serif !important;
+    font-size: 12pt !important;
+  }
+  .ml-table th {
+    font-weight: 700 !important;
   }
   .app-container,
   .main-content,

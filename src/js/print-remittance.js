@@ -25,7 +25,7 @@ function generateRemittanceSlipHTML(data) {
     const net = parseFloat(d.NetDeposit) || 0;
     const rowNum = i + 1;
     const honoraryBadge = d.membershipStatus === 'Honorary'
-      ? ` <span style="display:inline-block;background:#FEF3C7;border:1px solid #FDE68A;border-radius:3px;padding:0 5px;font-size:9px;font-weight:600;color:#D97706;vertical-align:middle">${parseInt(d.honoraryYears) || 0}/10</span>`
+      ? ` <span style="display:inline-block;background:#FEF3C7;border:1px solid #FDE68A;border-radius:3px;padding:0 5px;font-size:12pt;font-weight:600;color:#D97706;vertical-align:middle">${parseInt(d.honoraryYears) || 0}/10</span>`
       : '';
     return `<tr>
       <td style="text-align:center">${escapeHtml(afNo)}</td>
@@ -91,15 +91,15 @@ function generateRemittanceSlipHTML(data) {
 <style>
   @page {
     size: A4 portrait;
-    margin: 10mm 8mm 8mm 8mm;
+    margin: 12.7mm;
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body {
-    font-family: 'Segoe UI', 'Arial', sans-serif;
-    font-size: 8px;
+    font-family: 'Times New Roman', Times, serif;
+    font-size: 12pt;
     color: #000;
     background: #fff;
-    line-height: 1.2;
+    line-height: 1.25;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
@@ -120,7 +120,7 @@ function generateRemittanceSlipHTML(data) {
     text-align: center;
   }
   .org-name {
-    font-size: 10px;
+    font-size: 12pt;
     font-weight: 800;
     color: #1E3A5F;
     letter-spacing: 0.2px;
@@ -128,12 +128,12 @@ function generateRemittanceSlipHTML(data) {
     line-height: 1.15;
   }
   .org-addr {
-    font-size: 7px;
+    font-size: 12pt;
     color: #000;
     font-style: italic;
   }
   .org-sec {
-    font-size: 6.5px;
+    font-size: 12pt;
     color: #444;
   }
   .title-row {
@@ -143,7 +143,7 @@ function generateRemittanceSlipHTML(data) {
     padding: 0 150px;
   }
   .title-row h2 {
-    font-size: 13px;
+    font-size: 12pt;
     font-weight: 800;
     color: #1E3A5F;
     letter-spacing: 2px;
@@ -160,13 +160,13 @@ function generateRemittanceSlipHTML(data) {
     margin-bottom: 2px;
   }
   .tr-label {
-    font-size: 7px;
+    font-size: 12pt;
     font-weight: 700;
     color: #222;
     text-transform: uppercase;
   }
   .tr-value {
-    font-size: 8px;
+    font-size: 12pt;
     font-weight: 600;
     color: #000;
     display: inline-block;
@@ -176,13 +176,13 @@ function generateRemittanceSlipHTML(data) {
     text-align: right;
   }
   .tr-label {
-    font-size: 7px;
+    font-size: 12pt;
     font-weight: 700;
     color: #222;
     text-transform: uppercase;
   }
   .tr-value {
-    font-size: 8px;
+    font-size: 12pt;
     font-weight: 600;
     color: #000;
     display: inline-block;
@@ -197,11 +197,12 @@ function generateRemittanceSlipHTML(data) {
   table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 7.5px;
+    font-size: 12pt;
+    table-layout: fixed;
   }
   thead th {
     font-weight: 700;
-    font-size: 7px;
+    font-size: 12pt;
     color: #000;
     text-transform: uppercase;
     letter-spacing: 0.2px;
@@ -215,9 +216,10 @@ function generateRemittanceSlipHTML(data) {
     padding: 2px 3px;
     border: 1px solid #000;
     color: #000;
-    font-size: 7.5px;
-    height: 15px;
+    font-size: 12pt;
     vertical-align: middle;
+    overflow-wrap: break-word;
+    word-wrap: break-word;
   }
   td.amt {
     text-align: right;
@@ -241,7 +243,7 @@ function generateRemittanceSlipHTML(data) {
     flex: 1;
   }
   .sig-name {
-    font-size: 9px;
+    font-size: 12pt;
     font-weight: 600;
     color: #000;
     min-height: 18px;
@@ -253,7 +255,7 @@ function generateRemittanceSlipHTML(data) {
     height: 1px;
   }
   .sig-lbl {
-    font-size: 7.5px;
+    font-size: 12pt;
     font-weight: 700;
     color: #222;
     text-transform: uppercase;
@@ -261,7 +263,7 @@ function generateRemittanceSlipHTML(data) {
   }
   .print-ts {
     text-align: right;
-    font-size: 6px;
+    font-size: 12pt;
     color: #888;
     margin-top: 2px;
   }

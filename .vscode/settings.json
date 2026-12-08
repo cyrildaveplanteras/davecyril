@@ -1,0 +1,46 @@
+{
+  "files.watcherExclude": {
+    "**/release/**": true,
+    "**/release-*/**": true,
+    "**/node_modules/**": true,
+    "**/*.asar": true
+  },
+  "files.exclude": {
+    "release-140": true
+  },
+  "search.exclude": {
+    "**/release/**": true,
+    "**/release-*/**": true,
+    "**/*.asar": true
+  },
+  "workbench.colorCustomizations": {
+    "activityBar.activeBackground": "#2a2c2f",
+    "activityBar.activeBorder": "#e7e7e7",
+    "activityBar.background": "#2a2c2f",
+    "activityBar.foreground": "#e7e7e7",
+    "activityBar.inactiveForeground": "#e7e7e799",
+    "activityBarBadge.background": "#a73864",
+    "activityBarBadge.foreground": "#e7e7e7",
+    "activityBarTop.activeBackground": "#2a2c2f",
+    "activityBarTop.activeBorder": "#e7e7e7",
+    "activityBarTop.background": "#2a2c2f",
+    "activityBarTop.foreground": "#e7e7e7",
+    "activityBarTop.inactiveForeground": "#e7e7e799",
+    "commandCenter.border": "#e7e7e799",
+    "commandCenter.foreground": "#e7e7e7",
+    "sash.hoverBorder": "#2a2c2f",
+    "statusBar.background": "#121314",
+    "statusBar.debuggingBackground": "#121314",
+    "statusBar.debuggingForeground": "#e7e7e7",
+    "statusBar.foreground": "#e7e7e7",
+    "statusBar.inactiveBackground": "#121314",
+    "statusBarItem.hoverBackground": "#2a2c2f",
+    "statusBarItem.remoteBackground": "#8f3060",
+    "statusBarItem.remoteForeground": "#e7e7e7",
+    "titleBar.activeBackground": "#121314",
+    "titleBar.activeForeground": "#e7e7e7",
+    "titleBar.inactiveBackground": "#12131499",
+    "titleBar.inactiveForeground": "#e7e7e799"
+  },
+  "peacock.color": "#121314"
+}

@@ -2,8 +2,8 @@ let reportData = null;
 let mmlDiedMonthly = {};
 let currentReportType = null;
 let mmlFilters = {
-  month: String(new Date().getMonth() + 1).padStart(2, '0'),
-  year: new Date().getFullYear(),
+  month: 'ALL',
+  year: '',
   district: '',
   province: '',
   municipality: '',
@@ -229,13 +229,16 @@ async function renderReports() {
           <div class="mml-filter-grid">
             <div class="mml-filter-group">
               <label>Reporting Month</label>
-              <select id="mmlMonth">
+              <select id="mmlMonth" onchange="onMMLMonthChange()">
+                <option value="ALL" ${mmlFilters.month === 'ALL' ? 'selected' : ''}>All Members (All Months)</option>
                 ${MONTHS.map((m, i) => `<option value="${String(i+1).padStart(2,'0')}" ${mmlFilters.month === String(i+1).padStart(2,'0') ? 'selected' : ''}>${m}</option>`).join('')}
               </select>
+              <small id="mmlMonthHint" class="filter-hint">Select a month, or "All Members" to include every registration month.</small>
             </div>
             <div class="mml-filter-group">
               <label>Reporting Year</label>
-              <input type="number" id="mmlYear" value="${mmlFilters.year}" min="2020" max="2100">
+              <input type="number" id="mmlYear" value="${mmlFilters.year ?? ''}" min="2020" max="2100" placeholder="All Years" title="Clear to include all years">
+              <small class="filter-hint">Clear to include all years.</small>
             </div>
             <div class="mml-filter-group">
               <label>District</label>
@@ -412,18 +415,109 @@ async function renderReports() {
 
 function resetMMLFilters() {
   mmlFilters = {
-    month: String(new Date().getMonth() + 1).padStart(2, '0'),
-    year: new Date().getFullYear(),
+    month: 'ALL',
+    year: '',
     district: '', province: '', municipality: '', barangay: '', coordinator_id: '', membership_status: ''
   };
   document.getElementById('mmlMonth').value = mmlFilters.month;
   document.getElementById('mmlYear').value = mmlFilters.year;
+  onMMLMonthChange();
   document.getElementById('mmlDistrict').value = '';
   document.getElementById('mmlProvince').value = '';
   setInnerHTML('mmlMunicipality', '<option value="">All Municipalities</option>');
   setInnerHTML('mmlBarangay', '<option value="">All Barangays</option>');
   document.getElementById('mmlCoordinator').value = '';
   document.getElementById('mmlMembershipStatus').value = '';
+}
+
+// Month filter supports "ALL" (all registration months). Year input is
+// optional — empty means all years. When month is ALL the year field is
+// disabled/cleared so "All Members" truly returns everyone (other filters
+// like district/coordinator still apply).
+function mmlIsAllMonths() {
+  return mmlFilters.month === 'ALL' || mmlFilters.month === '' || mmlFilters.month == null;
+}
+
+function mmlPeriodLabel() {
+  const hasYear = mmlFilters.year !== null && mmlFilters.year !== undefined && String(mmlFilters.year).trim() !== '';
+  if (mmlIsAllMonths() && !hasYear) return 'All Members';
+  if (mmlIsAllMonths()) return `All Months ${mmlFilters.year}`;
+  const monthName = MONTHS[parseInt(mmlFilters.month, 10) - 1] || 'Unknown';
+  return hasYear ? `${monthName} ${mmlFilters.year}` : `${monthName} (All Years)`;
+}
+
+function mmlFileLabel() {
+  const hasYear = mmlFilters.year !== null && mmlFilters.year !== undefined && String(mmlFilters.year).trim() !== '';
+  if (mmlIsAllMonths() && !hasYear) return 'AllMembers';
+  if (mmlIsAllMonths()) return `AllMonths_${mmlFilters.year}`;
+  const monthName = MONTHS[parseInt(mmlFilters.month, 10) - 1] || 'Unknown';
+  return hasYear ? `${monthName}_${mmlFilters.year}` : `${monthName}_AllYears`;
+}
+
+function onMMLMonthChange() {
+  const monthEl = document.getElementById('mmlMonth');
+  const yearEl = document.getElementById('mmlYear');
+  if (!monthEl || !yearEl) return;
+  if (monthEl.value === 'ALL') {
+    yearEl.value = '';
+    yearEl.disabled = true;
+    yearEl.placeholder = 'All Years (disabled)';
+  } else {
+    yearEl.disabled = false;
+    yearEl.placeholder = 'All Years';
+    if (!yearEl.value) yearEl.value = new Date().getFullYear();
+  }
+}
+
+// ===== MEMBER MASTER LIST PRINT: PAPER SIZES =====
+// Physical dimensions in mm. Long Bond (8.5x13in = 215.9x330.2mm) is NOT
+// Legal (8.5x14in = 215.9x355.6mm). `css` feeds the print stylesheet @page
+// rule; micron values (mm * 1000) feed Electron's printToPDF / print APIs,
+// which have no named "Long Bond" size.
+const MML_PAPER_SIZES = {
+  long:  { label: 'Long Bond Paper',  dims: '8.5 × 13 in',  widthMm: 215.9, heightMm: 330.2 },
+  short: { label: 'Short Bond Paper', dims: '8.5 × 11 in',  widthMm: 215.9, heightMm: 279.4 },
+  a4:    { label: 'A4',               dims: '8.27 × 11.69 in', widthMm: 210,  heightMm: 297 },
+  legal: { label: 'Legal',            dims: '8.5 × 14 in',   widthMm: 215.9, heightMm: 355.6 }
+};
+const MML_MARGIN_MM = 12.7; // Mandatory 0.50in print margins on all sides
+
+// High-density default: measured on Long Bond portrait with realistic data
+// (9 columns incl. Sales Coordinator). 7.5pt is the size that holds 40-50 on
+// EVERY page: typical 50 members = 1 page; typical/stress 100 members print
+// with every full page ~47-57 rows. 8pt no longer clears the bar once the
+// 9th column forces wraps (worst pages ~33). Floor for readability.
+// Standard 12pt remains one click away in the Print modal.
+const MML_DENSITY_FONT = 7.5;
+
+function mmlSavedPaper() {
+  try {
+    const v = localStorage.getItem('mmlPaperSize');
+    if (v && MML_PAPER_SIZES[v]) return v;
+  } catch (_) {}
+  return 'long'; // Long Bond is the default unless staff saved a preference
+}
+function mmlSavedOrientation() {
+  try {
+    const v = localStorage.getItem('mmlOrientation');
+    if (v === 'landscape' || v === 'portrait') return v;
+  } catch (_) {}
+  return 'portrait'; // default: density preset needs portrait for 40-50/page
+}
+// Density preset font size for member-data text (headers/titles stay 12pt).
+// Standard = 12; high-density value is set from measured rows-per-page data.
+function mmlSavedFontSize() {
+  try {
+    const v = parseFloat(localStorage.getItem('mmlFontSize'));
+    if (v >= 7.5 && v <= 12) return v;
+  } catch (_) {}
+  return MML_DENSITY_FONT; // default: high-density so 40-50 members fit per page
+}
+let mmlPrintOpts = { paper: mmlSavedPaper(), orientation: mmlSavedOrientation(), fontSize: mmlSavedFontSize(), printer: '' };
+
+function mmlPrintFontSize() {
+  const v = parseFloat(mmlPrintOpts.fontSize);
+  return (v >= 8 && v <= 12) ? v : mmlSavedFontSize();
 }
 
 async function generateReport(type) {
@@ -793,25 +887,25 @@ function buildRemittanceSlipHTML(data) {
   return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><title>Damayan Remittance Slip</title>
 <style>
-  @page { size: A4 portrait; margin: 8mm; }
+  @page { size: A4 portrait; margin: 12.7mm; }
   * { margin:0; padding:0; box-sizing:border-box; }
-  body { font-family: Arial, sans-serif; font-size: 8pt; color: #000; background: #fff; line-height: 1.2; }
+  body { font-family: 'Times New Roman', Times, serif; font-size: 12pt; color: #000; background: #fff; line-height: 1.25; }
   .slip-page { width: 100%; padding: 3mm 0; position: relative; }
   .org-row { text-align: center; margin-bottom: 6px; }
   .org-row-inner { display: inline-flex; align-items: center; gap: 12px; text-align: left; }
   .org-logo { flex-shrink: 0; }
   .org-logo img { width: 35px; height: 35px; object-fit: contain; display: block; }
-  .org-name { font-size: 10pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; line-height: 1.15; }
-  .org-addr { font-size: 7pt; line-height: 1.2; }
-  .org-sec { font-size: 6.5pt; }
+  .org-name { font-size: 12pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; line-height: 1.15; }
+  .org-addr { font-size: 12pt; line-height: 1.2; }
+  .org-sec { font-size: 12pt; }
   .title-row { position: relative; margin: 4px 0 4px; text-align: center; border-bottom: 2px solid #000; padding-bottom: 3px; }
   .title-row h2 { font-size: 12pt; font-weight: 700; letter-spacing: 1px; }
-  .date-info { position: absolute; right: 0; top: 0; text-align: right; font-size: 7pt; }
+  .date-info { position: absolute; right: 0; top: 0; text-align: right; font-size: 12pt; }
   .date-info .lbl { font-weight: 700; }
   .date-info .val { display: inline-block; min-width: 100px; border-bottom: 1px solid #000; text-align: right; }
-  table { width: 100%; border-collapse: collapse; font-size: 7.5pt; margin-top: 1px; }
-  thead th { font-size: 7pt; font-weight: 700; border: 1px solid #000; padding: 3px 3px; text-align: center; vertical-align: middle; background: #fff; }
-  tbody td { border: 1px solid #000; padding: 3px 3px; font-size: 7.5pt; vertical-align: middle; }
+  table { width: 100%; border-collapse: collapse; font-size: 12pt; margin-top: 1px; }
+  thead th { font-size: 12pt; font-weight: 700; border: 1px solid #000; padding: 3px 3px; text-align: center; vertical-align: middle; background: #fff; }
+  tbody td { border: 1px solid #000; padding: 3px 3px; font-size: 12pt; vertical-align: middle; }
   td.c { text-align: center; }
   td.l { text-align: left; padding-left: 6px; }
   td.r { text-align: right; padding-right: 6px; font-variant-numeric: tabular-nums; }
@@ -820,8 +914,8 @@ function buildRemittanceSlipHTML(data) {
   .sig-row { display: flex; justify-content: space-between; }
   .sig-box { text-align: center; width: 30%; }
   .sig-line { border-top: 1px solid #000; margin-top: 24px; height: 1px; width: 80%; margin-left: auto; margin-right: auto; }
-  .sig-label { font-size: 8pt; font-weight: 700; margin-top: 2px; }
-  .print-info { text-align: center; font-size: 6pt; color: #555; margin-top: 4px; }
+  .sig-label { font-size: 12pt; font-weight: 700; margin-top: 2px; }
+  .print-info { text-align: center; font-size: 12pt; color: #555; margin-top: 4px; }
   .col-af { width: 9%; }
   .col-name { width: 25%; }
   .col-sc { width: 16%; }
@@ -847,7 +941,7 @@ function buildRemittanceSlipHTML(data) {
   </div>
   <div class="title-row">
     <h2>DAMAYAN REMITTANCE SLIP</h2>
-    <div style="font-size:8pt;font-weight:600;color:#444;margin-top:-4px;margin-bottom:2px">Remittance No: ${escapeHtml(data.RemittanceNo || '')}</div>
+    <div style="font-size:12pt;font-weight:600;color:#444;margin-top:-4px;margin-bottom:2px">Remittance No: ${escapeHtml(data.RemittanceNo || '')}</div>
     <div class="date-info">
       <div><span class="lbl">Date Deposit :</span> <span class="val">${escapeHtml(dateDeposit)}</span></div>
       <div style="margin-top:3px"><span class="lbl">Total Deposit :</span> <span class="val">&#8369;${totalNet.toFixed(2)}</span></div>
@@ -1034,6 +1128,7 @@ async function showMMLFilterPanel() {
   currentReportType = 'member-master-list';
 
   await loadMMLFilterOptions();
+  onMMLMonthChange();
 }
 
 async function loadMMLFilterOptions() {
@@ -1541,8 +1636,12 @@ async function loadDFMBarangays(municipalityId) {
 }
 
 async function generateMemberMasterListReport() {
-  mmlFilters.month = document.getElementById('mmlMonth').value;
-  mmlFilters.year = parseInt(document.getElementById('mmlYear').value) || new Date().getFullYear();
+  const rawMonth = document.getElementById('mmlMonth').value;
+  const rawYear = document.getElementById('mmlYear').value;
+  const isAll = rawMonth === 'ALL';
+  mmlFilters.month = rawMonth;
+  // "Truly everyone": All Members ignores the year too.
+  mmlFilters.year = isAll ? '' : (parseInt(rawYear, 10) || '');
   mmlFilters.district = document.getElementById('mmlDistrict').value;
   mmlFilters.province = document.getElementById('mmlProvince').value;
   mmlFilters.municipality = document.getElementById('mmlMunicipality').value;
@@ -1553,8 +1652,8 @@ async function generateMemberMasterListReport() {
   showLoading();
   try {
     const result = await window.api.getReport('member-master-list', {
-      month: mmlFilters.month,
-      year: mmlFilters.year,
+      month: isAll ? null : mmlFilters.month,
+      year: isAll ? null : (mmlFilters.year === '' ? null : mmlFilters.year),
       district: mmlFilters.district,
       province: mmlFilters.province ? parseInt(mmlFilters.province) : null,
       municipality: mmlFilters.municipality ? parseInt(mmlFilters.municipality) : null,
@@ -1579,8 +1678,7 @@ async function generateMemberMasterListReport() {
 }
 
 function renderMMLResult() {
-  const monthName = MONTHS[parseInt(mmlFilters.month) - 1] || 'Unknown';
-  const yearLabel = mmlFilters.year;
+  const periodLabel = mmlPeriodLabel();
   const container = document.getElementById('reportResultContainer');
   if (!container) return;
 
@@ -1623,6 +1721,7 @@ function renderMMLResult() {
       <td>${escapeHtml(m.address || '')}</td>
       <td>${escapeHtml(m.af_no || '')}</td>
       <td style="font-weight:700;color:${renewalColor}">${m.renewal_date ? formatDate(m.renewal_date) : '—'}</td>
+      <td>${escapeHtml(m.SalesCoordinator || '')}</td>
       <td class="text-right">${formatCurrency(balance)}</td>
       <td></td>
       <td></td>
@@ -1636,7 +1735,7 @@ function renderMMLResult() {
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
           Back to Reports
         </button>
-        <h3>Member Master List - ${monthName} ${yearLabel}</h3>
+        <h3>Member Master List - ${escapeHtml(periodLabel)}</h3>
         <span class="report-result-count">${reportData.length} members</span>
       </div>
 
@@ -1653,13 +1752,13 @@ function renderMMLResult() {
 
       <div class="card report-result-card report-result-reveal">
         <div class="card-header">
-          <h3 id="reportTitle">Member Master List - ${monthName} ${yearLabel}</h3>
+          <h3 id="reportTitle">Member Master List - ${escapeHtml(periodLabel)}</h3>
           <div class="btn-group">
-            <button class="btn btn-primary btn-sm" onclick="exportMMLPDF('landscape')">PDF (Landscape)</button>
-            <button class="btn btn-primary btn-sm" onclick="exportMMLPDF('portrait')">PDF (Portrait)</button>
+            <button id="mmlPdfLandscapeBtn" class="btn btn-primary btn-sm" onclick="exportMMLPDF('landscape')">PDF (Landscape)</button>
+            <button id="mmlPdfPortraitBtn" class="btn btn-primary btn-sm" onclick="exportMMLPDF('portrait')">PDF (Portrait)</button>
             <button class="btn btn-success btn-sm" onclick="exportMMLExcel()">Export Excel</button>
             <button class="btn btn-secondary btn-sm" onclick="exportMMLCSV()">Export CSV</button>
-            <button class="btn btn-outline btn-sm" onclick="exportMMLPrint()">Print</button>
+            <button class="btn btn-outline btn-sm" onclick="showMMLPrintOptions()">Print</button>
           </div>
         </div>
         <div class="card-body">
@@ -1676,6 +1775,7 @@ function renderMMLResult() {
                   <th>Address</th>
                   <th style="width:90px">AF No.</th>
                   <th style="width:120px">Renewal Date</th>
+                  <th>Sales Coordinator</th>
                   <th style="width:90px">Balance</th>
                   <th style="width:80px">Deposit</th>
                   <th style="width:80px">Signature</th>
@@ -1687,6 +1787,7 @@ function renderMMLResult() {
         </div>
       </div>
     </div>`;
+  mmlRefreshPDFButtons();
 }
 
 function resetDFMFilters() {
@@ -1939,18 +2040,18 @@ async function exportReportPDF() {
 <html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { font-family: 'Segoe UI', -apple-system, sans-serif; padding: 40px; color: #1F2937; }
+  body { font-family: 'Times New Roman', Times, serif; font-size: 12pt; padding: 20px; color: #1F2937; }
   .header { text-align: center; margin-bottom: 24px; border-bottom: 2px solid #16A34A; padding-bottom: 16px; }
-  .header h1 { color: #16A34A; font-size: 20px; letter-spacing: 1px; }
-  .header h2 { color: #1F2937; font-size: 16px; font-weight: 600; margin-top: 4px; }
-  .header p { color: #6B7280; font-size: 12px; margin-top: 2px; }
-  table { width: 100%; border-collapse: collapse; font-size: 10px; margin-top: 16px; }
-  th { background: #0B3D2E; color: #fff; padding: 8px 10px; text-align: left; font-weight: 600; font-size: 9px; text-transform: uppercase; letter-spacing: 0.3px; }
-  td { padding: 6px 10px; border-bottom: 1px solid #E5E7EB; color: #1F2937; }
+  .header h1 { color: #16A34A; font-size: 12pt; letter-spacing: 1px; font-weight: 700; }
+  .header h2 { color: #1F2937; font-size: 12pt; font-weight: 700; margin-top: 4px; }
+  .header p { color: #6B7280; font-size: 12pt; margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12pt; margin-top: 16px; }
+  th { background: #0B3D2E; color: #fff; padding: 8px 10px; text-align: left; font-weight: 700; font-size: 12pt; text-transform: uppercase; letter-spacing: 0.3px; }
+  td { padding: 6px 10px; border-bottom: 1px solid #E5E7EB; color: #1F2937; font-size: 12pt; }
   tr:nth-child(even) td { background: #F8FAFC; }
   .text-right { text-align: right; }
-  .footer { text-align: center; margin-top: 32px; padding-top: 16px; border-top: 1px solid #E5E7EB; font-size: 11px; color: #9CA3AF; }
-  @page { size: A4 portrait; margin: 15mm 20mm; }
+  .footer { text-align: center; margin-top: 32px; padding-top: 16px; border-top: 1px solid #E5E7EB; font-size: 12pt; color: #9CA3AF; }
+  @page { size: A4 portrait; margin: 12.7mm; }
 </style></head><body>
 <div class="header">
   <h1>GOLDENHOPE</h1>
@@ -2012,14 +2113,47 @@ function mmlBuildRows() {
     name: m.full_name || '',
     address: [m.barangay_name, m.municipality_name].filter(Boolean).join(', '),
     afno: m.af_no || '',
+    sc: m.SalesCoordinator || '',
     balance: parseFloat(m.computed_balance) || 0,
     renewal_date: m.renewal_date || ''
   }));
 }
 
-function generateMMLHTML(logoUrl) {
-  const monthName = MONTHS[parseInt(mmlFilters.month) - 1] || 'Unknown';
-  const yearLabel = mmlFilters.year;
+function generateMMLHTML(logoUrl, printOpts) {
+  const opts = printOpts || mmlPrintOpts || {};
+  const paper = MML_PAPER_SIZES[opts.paper] ? opts.paper : 'long';
+  const orientation = opts.orientation === 'landscape' ? 'landscape' : 'portrait';
+  const paperDef = MML_PAPER_SIZES[paper];
+  // Data-text size for the density preset (8–12pt). Titles, column headers
+  // and page numbers always stay 12pt; only member data and meta lines scale.
+  const _f = parseFloat(opts.fontSize);
+  const F = (_f >= 7.5 && _f <= 12) ? _f : mmlPrintFontSize();
+  // Chromium honors explicit @page lengths but silently drops the whole size
+  // declaration when an orientation keyword follows explicit dimensions
+  // (verified: falls back to Letter). So pre-swap width/height for landscape
+  // and NEVER emit the orientation keyword with explicit sizes.
+  const pageCss = orientation === 'landscape'
+    ? `${paperDef.heightMm}mm ${paperDef.widthMm}mm`
+    : `${paperDef.widthMm}mm ${paperDef.heightMm}mm`;
+  const isAll = mmlIsAllMonths();
+  const periodLabel = mmlPeriodLabel();
+  const periodUpper = periodLabel.toUpperCase();
+  // Scope without the trailing "MEMBERS" word: "OCTOBER 2026" or "ALL".
+  const scopeUpper = isAll ? 'ALL' : periodUpper;
+  // Density mode (F < 12): EVERYTHING scales to F except the page counter,
+  // which lives in the margin and stays 12pt. Narrow columns rebalance toward
+  // Name/Address so rows wrap less and stay short.
+  const dense = F < 12;
+  const H = dense ? F : 12; // header/title/column-header size
+  // Column order MUST match thead/tbody: No, Name, Address, AF, Renewal,
+  // SalesCoordinator, Balance, Deposit, Signature.
+  // NOTE: every header label must fit its column on ONE line, else centered
+  // header text bleeds into the neighbour cell (seen: Deposit vs Signature).
+  // Renewal 11% fits "Sep 25, 2026"; Deposit 6% fits "Deposit" at 8pt.
+  const colW = dense
+    ? ['4%', '19%', '22%', '7%', '11%', '16%', '8%', '6%', '7%']
+    : ['4%', '18%', '18%', '7%', '10%', '12%', '9%', '9%', '13%'];
+  const cellPad = F <= 9 ? '2px 3px' : '3px 4px';
   const now = new Date();
   const genDate = formatDate(fmtLocalDate(now));
   const genTime = now.toLocaleTimeString('en-PH', { hour: '2-digit', minute: '2-digit', hour12: true });
@@ -2029,20 +2163,28 @@ function generateMMLHTML(logoUrl) {
   const rows = mmlBuildRows();
 
   const MONTH_ABBR = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
-  const diedCells = MONTH_ABBR.slice(0, 4).map((abbr, i) =>
-    `<span class="died-cell"><span class="died-left">${abbr}: ${mmlDiedMonthly[i + 1] || 0}</span><span class="died-mid">${MONTH_ABBR[i + 4]}: ${mmlDiedMonthly[i + 5] || 0}</span><span class="died-right">${MONTH_ABBR[i + 8]}: ${mmlDiedMonthly[i + 9] || 0}</span></span>`
-  ).join('<br>');
+  // Two compact lines of six months (saves a full line-pair vs the old layout).
+  const diedCells = MONTH_ABBR.slice(0, 6).map((abbr, i) =>
+    `<span class="died-m">${abbr}: ${mmlDiedMonthly[i + 1] || 0}</span>`
+  ).join('') + '<br>' + MONTH_ABBR.slice(6).map((abbr, i) =>
+    `<span class="died-m">${abbr}: ${mmlDiedMonthly[i + 7] || 0}</span>`
+  ).join('');
 
   const tableRows = rows.map(r => {
     const due = mmlRenewalDue(r.renewal_date);
     const renewalColor = due ? '#DC2626' : '#2563EB';
-    const renewalDateLabel = r.renewal_date ? formatDate(r.renewal_date) : '—';
+    // Density mode uses the abbreviated month ("Sep 25, 2026" vs "September 25,
+    // 2026") so renewal dates stay on one line. Same date, no data lost.
+    const renewalDateLabel = r.renewal_date
+      ? (dense ? formatDateOnly(r.renewal_date) : formatDate(r.renewal_date))
+      : '—';
     return `<tr>
     <td class="c">${r.num}</td>
     <td>${escapeHtml(r.name)}</td>
     <td>${escapeHtml(r.address)}</td>
     <td class="c">${escapeHtml(r.afno)}</td>
     <td class="c" style="color:${renewalColor};font-weight:700">${renewalDateLabel}</td>
+    <td>${escapeHtml(r.sc)}</td>
     <td class="c">${formatCurrency(r.balance)}</td>
     <td></td>
     <td></td>
@@ -2054,16 +2196,16 @@ function generateMMLHTML(logoUrl) {
     : '';
 
   return `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Member Master List - ${monthName} ${yearLabel}</title>
+<html><head><meta charset="utf-8"><title>Member Master List - ${escapeHtml(periodLabel)}</title>
 <style>
   @page {
-    size: A4 portrait;
-    margin: 15mm 12mm 15mm 12mm;
+    size: ${pageCss};
+    margin: ${MML_MARGIN_MM}mm;
     @bottom-center {
       content: "Page " counter(page);
-      font-size: 8pt;
+      font-size: 12pt;
       color: #555;
-      font-family: Arial, sans-serif;
+      font-family: 'Times New Roman', Times, serif;
     }
   }
   @media print {
@@ -2094,30 +2236,31 @@ function generateMMLHTML(logoUrl) {
     box-sizing: border-box;
   }
   body {
-    font-family: Arial, 'Helvetica', sans-serif;
-    font-size: 10pt;
-    line-height: 1.3;
+    font-family: 'Times New Roman', Times, serif;
+    font-size: ${F}pt;
+    line-height: ${dense ? '1.25' : '1.3'};
     color: #000;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
 
-  /* ===== HEADER ===== */
+  /* ===== HEADER (centered unit; logo slot renders only with a logo) ===== */
   .header-row {
     text-align: center;
-    margin-bottom: 6px;
+    margin-bottom: ${dense ? '2px' : '4px'};
   }
   .header-inner {
     display: inline-flex;
-    align-items: flex-start;
-    text-align: left;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
   }
   .header-left {
-    width: 75px;
+    width: ${dense ? '38px' : '52px'};
     flex-shrink: 0;
   }
   .logo-img {
-    width: 65px;
+    width: ${dense ? '32px' : '46px'};
     height: auto;
     display: block;
   }
@@ -2125,7 +2268,7 @@ function generateMMLHTML(logoUrl) {
     text-align: center;
   }
   .org-name {
-    font-size: 12pt;
+    font-size: ${H}pt;
     font-weight: 700;
     color: #000;
     text-transform: uppercase;
@@ -2133,22 +2276,22 @@ function generateMMLHTML(logoUrl) {
     line-height: 1.15;
   }
   .org-address {
-    font-size: 8pt;
+    font-size: ${H}pt;
     color: #000;
     margin-top: 1px;
   }
   .sec-reg {
-    font-size: 7.5pt;
+    font-size: ${H}pt;
     color: #000;
     margin-top: 1px;
   }
   /* ===== TITLE ===== */
   .report-title {
     text-align: center;
-    margin: 10px 0 6px 0;
+    margin: ${dense ? '4px 0 2px 0' : '6px 0 4px 0'};
   }
   .report-title h1 {
-    font-size: 15pt;
+    font-size: ${H}pt;
     font-weight: 700;
     color: #000;
     text-transform: uppercase;
@@ -2158,10 +2301,10 @@ function generateMMLHTML(logoUrl) {
   .month-info {
     display: flex;
     justify-content: space-between;
-    font-size: 9pt;
+    font-size: ${F}pt;
     font-weight: 700;
     color: #000;
-    margin: 4px 0 6px 0;
+    margin: 2px 0 ${dense ? '2px' : '4px'} 0;
   }
   .month-info-right {
     text-align: right;
@@ -2169,32 +2312,31 @@ function generateMMLHTML(logoUrl) {
 
   .died-reference {
     text-align: left;
-    font-size: 10pt;
+    font-size: ${F}pt;
     font-weight: 700;
     color: #000;
-    margin-top: 10px;
-    line-height: 1.6;
+    margin-top: ${dense ? '4px' : '8px'};
+    line-height: ${dense ? '1.3' : '1.5'};
   }
   .died-cell {
     display: block;
   }
-  .died-left, .died-mid, .died-right {
+  .died-m {
     display: inline-block;
-    width: 90px;
+    width: 112px;
   }
-  .died-mid { margin-left: 30px; }
-  .died-right { margin-left: 30px; }
 
-  /* ===== TABLE ===== */
+  /* ===== TABLE (fixed layout, wraps instead of clipping) ===== */
   table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 10pt;
+    table-layout: fixed;
+    font-size: ${F}pt;
   }
   thead th {
     font-weight: 700;
-    font-size: 10pt;
-    padding: 5px 4px;
+    font-size: ${H}pt;
+    padding: ${cellPad};
     border: 1px solid #000;
     text-align: center;
     vertical-align: middle;
@@ -2202,10 +2344,13 @@ function generateMMLHTML(logoUrl) {
     background: #fff;
   }
   tbody td {
-    padding: 4px 4px;
+    padding: ${cellPad};
     border: 1px solid #000;
     vertical-align: middle;
     color: #000;
+    font-size: ${F}pt;
+    overflow-wrap: break-word;
+    word-wrap: break-word;
   }
   td.c {
     text-align: center;
@@ -2215,9 +2360,7 @@ function generateMMLHTML(logoUrl) {
 
 <div class="header-row">
   <div class="header-inner">
-    <div class="header-left">
-      ${logoHtml}
-    </div>
+    ${logoHtml ? `<div class="header-left">${logoHtml}</div>` : ''}
     <div class="header-center">
       <div class="org-name">GoldenHope Damayan Association and Support Inc.</div>
       <div class="org-address">Poblacion, Manukan, Zamboanga del Norte</div>
@@ -2231,27 +2374,31 @@ function generateMMLHTML(logoUrl) {
 </div>
 
 <div class="month-info">
-  <span class="month-info-left">MONTH UPDATE : ${monthName.toUpperCase()} ${yearLabel}</span>
-  <span class="month-info-right">Month of ${monthName} ${yearLabel}</span>
+  <span class="month-info-left">MONTH UPDATE : ${periodUpper}</span>
+  <span class="month-info-right">${isAll ? 'All Members' : `Month of ${escapeHtml(periodLabel)}`}</span>
 </div>
 
 <table>
+  <colgroup>
+    ${colW.map(w => `<col style="width:${w}">`).join('')}
+  </colgroup>
   <thead>
     <tr>
-      <th style="width:30px">No.</th>
-      <th style="width:26%">Member's Name</th>
-      <th style="width:22%">Address</th>
-      <th style="width:10%">AF No.</th>
-      <th style="width:10%">Renewal Date</th>
-      <th style="width:10%">Balance</th>
-      <th style="width:10%">Deposit</th>
-      <th style="width:12%">Signature</th>
+      <th>No.</th>
+      <th>Member's Name</th>
+      <th>Address</th>
+      <th>AF No.</th>
+      <th>Renewal Date</th>
+      <th>Sales Coordinator</th>
+      <th>Balance</th>
+      <th>Deposit</th>
+      <th>Signature</th>
     </tr>
   </thead>
   <tbody>${tableRows}</tbody>
 </table>
 
-<div class="died-reference">DIED REFERENCE NO. OF ${monthName.toUpperCase()} ${yearLabel} MEMBERS :<br>${diedCells}</div>
+<div class="died-reference">DIED REFERENCE NO. OF ${scopeUpper} MEMBERS :<br>${diedCells}</div>
 
 </body></html>`;
 }
@@ -2261,12 +2408,21 @@ async function exportMMLPDF(orientation) {
   showLoading();
   try {
     const logo = await getPrintLogo();
-    const html = generateMMLHTML(logo);
-    const monthName = MONTHS[parseInt(mmlFilters.month) - 1] || 'Unknown';
-    const filename = `MemberMasterList_${monthName}_${mmlFilters.year}.pdf`;
+    // PDF buttons keep their orientation; paper comes from the print options
+    // (Long Bond default). Exact physical size is enforced via printToPDF.
+    const ori = orientation === 'landscape' ? 'landscape' : 'portrait';
+    const html = generateMMLHTML(logo, { paper: mmlPrintOpts.paper, orientation: ori });
+    const filename = `MemberMasterList_${mmlFileLabel()}_${mmlPrintOpts.paper}_${ori}_${mmlPrintFontSize()}pt.pdf`;
 
     let pdfResult;
-    if (orientation === 'landscape') {
+    if (typeof window.api.exportPrintToPDFCustom === 'function') {
+      const def = MML_PAPER_SIZES[mmlPrintOpts.paper] || MML_PAPER_SIZES.long;
+      pdfResult = await window.api.exportPrintToPDFCustom(html, filename, {
+        widthMicrons: Math.round(def.widthMm * 1000),
+        heightMicrons: Math.round(def.heightMm * 1000),
+        landscape: ori === 'landscape'
+      });
+    } else if (ori === 'landscape') {
       pdfResult = await window.api.exportPrintToPDFLandscape(html, filename);
     } else {
       pdfResult = await window.api.exportPrintToPDFPortrait(html, filename);
@@ -2285,39 +2441,230 @@ async function exportMMLPDF(orientation) {
   hideLoading();
 }
 
-async function exportMMLPrint() {
-  if (!reportData || reportData.length === 0) { showToast('No data to export', 'warning'); return; }
+function mmlPrintSummary() {
+  const def = MML_PAPER_SIZES[mmlPrintOpts.paper] || MML_PAPER_SIZES.long;
+  const ori = mmlPrintOpts.orientation === 'landscape' ? 'Landscape' : 'Portrait';
+  const F = mmlPrintFontSize();
+  const dens = F < 12 ? `High-density ${F}pt (~50 members/page on Long portrait)` : `Standard ${F}pt`;
+  return `${def.label} (${def.dims}) · ${ori} · margins 0.5in · ${dens}`;
+}
+
+// (Default density: see MML_DENSITY_FONT above.)
+function mmlRefreshPrintSummary() {
+  const s = document.getElementById('mmlPrintSummary');
+  if (s) s.textContent = `${mmlPrintSummary()} · ${reportData?.length || 0} member(s)`;
+}
+
+// Short paper name for button labels: Long / Short / A4 / Legal.
+function mmlPaperShort() {
+  const def = MML_PAPER_SIZES[mmlPrintOpts.paper] || MML_PAPER_SIZES.long;
+  return def.label.replace(' Bond Paper', '');
+}
+
+// Keep the PDF buttons in sync with the selected paper size so staff can see
+// what each export will produce before clicking.
+function mmlRefreshPDFButtons() {
+  const l = document.getElementById('mmlPdfLandscapeBtn');
+  const p = document.getElementById('mmlPdfPortraitBtn');
+  const f = `${mmlPrintFontSize()}pt`;
+  if (l) l.textContent = `PDF (${mmlPaperShort()} · Landscape · ${f})`;
+  if (p) p.textContent = `PDF (${mmlPaperShort()} · Portrait · ${f})`;
+}
+
+function showMMLPrintOptions() {
+  if (!reportData || reportData.length === 0) { showToast('No data to print', 'warning'); return; }
+  closeMMLPrintOptions();
+  const opts = Object.entries(MML_PAPER_SIZES).map(([k, d]) =>
+    `<option value="${k}" ${mmlPrintOpts.paper === k ? 'selected' : ''}>${escapeHtml(d.label)} — ${escapeHtml(d.dims)}</option>`
+  ).join('');
+  const el = document.createElement('div');
+  el.id = 'mmlPrintModal';
+  el.className = 'mml-print-overlay';
+  el.innerHTML = `
+    <div class="mml-print-card" role="dialog" aria-label="Print options">
+      <div class="mml-print-header"><h3>Print Member Master List</h3></div>
+      <div class="mml-print-body">
+        <div class="mml-print-group">
+          <label for="mmlPaperSel">Paper size</label>
+          <select id="mmlPaperSel" onchange="onMMLPaperChange()">${opts}</select>
+        </div>
+        <div class="mml-print-group">
+          <label>Orientation</label>
+          <div class="mml-print-radio">
+            <label><input type="radio" name="mmlOri" value="portrait" ${mmlPrintOpts.orientation !== 'landscape' ? 'checked' : ''} onchange="onMMLOrientationChange(this.value)"> Portrait (default)</label>
+            <label><input type="radio" name="mmlOri" value="landscape" ${mmlPrintOpts.orientation === 'landscape' ? 'checked' : ''} onchange="onMMLOrientationChange(this.value)"> Landscape</label>
+          </div>
+        </div>
+        <div class="mml-print-group">
+          <label>Density</label>
+          <div class="mml-print-radio">
+            <label><input type="radio" name="mmlDensity" value="standard" ${mmlPrintFontSize() >= 12 ? 'checked' : ''} onchange="onMMLDensityChange(this.value)"> Standard 12pt</label>
+            <label><input type="radio" name="mmlDensity" value="high" ${mmlPrintFontSize() < 12 ? 'checked' : ''} onchange="onMMLDensityChange(this.value)"> High-density ${MML_DENSITY_FONT}pt (~50/page, default)</label>
+          </div>
+        </div>
+        <div class="mml-print-group">
+          <label for="mmlPrinterSel">Printer (silent print only)</label>
+          <select id="mmlPrinterSel"><option value="">Loading printers…</option></select>
+        </div>
+        <div id="mmlPrintSummary" class="mml-print-summary">${escapeHtml(mmlPrintSummary())} · ${reportData.length} member(s)</div>
+        <div class="mml-print-note">The OS print dialog keeps final control of paper size and margins — please confirm <b>paper size</b> matches the selection above before printing. The PDF buttons always use the exact selected size.</div>
+      </div>
+      <div class="mml-print-actions">
+        <button class="btn btn-outline btn-sm" onclick="previewMMLPrint()">Preview</button>
+        <button class="btn btn-primary btn-sm" onclick="exportMMLPrint()">Print (dialog)</button>
+        <button class="btn btn-success btn-sm" onclick="silentMMLPrint()">Silent print</button>
+        <button class="btn btn-secondary btn-sm" onclick="closeMMLPrintOptions()">Cancel</button>
+      </div>
+    </div>`;
+  document.body.appendChild(el);
+  loadMMLPrinters();
+}
+
+function closeMMLPrintOptions() {
+  document.getElementById('mmlPrintModal')?.remove();
+}
+
+function onMMLPaperChange() {
+  const v = document.getElementById('mmlPaperSel')?.value;
+  if (v && MML_PAPER_SIZES[v]) {
+    mmlPrintOpts.paper = v;
+    try { localStorage.setItem('mmlPaperSize', v); } catch (_) {}
+  }
+  const s = document.getElementById('mmlPrintSummary');
+  if (s) s.textContent = `${mmlPrintSummary()} · ${reportData?.length || 0} member(s)`;
+  mmlRefreshPDFButtons();
+}
+
+function onMMLOrientationChange(v) {
+  mmlPrintOpts.orientation = v === 'landscape' ? 'landscape' : 'portrait';
+  try { localStorage.setItem('mmlOrientation', mmlPrintOpts.orientation); } catch (_) {}
+  mmlRefreshPrintSummary();
+  mmlRefreshPDFButtons();
+}
+
+function onMMLDensityChange(v) {
+  if (v === 'high') {
+    // High-density only achieves ~40/page on portrait — lock it in.
+    mmlPrintOpts.fontSize = MML_DENSITY_FONT;
+    mmlPrintOpts.orientation = 'portrait';
+    try {
+      localStorage.setItem('mmlFontSize', String(MML_DENSITY_FONT));
+      localStorage.setItem('mmlOrientation', 'portrait');
+    } catch (_) {}
+    document.querySelectorAll('input[name="mmlOri"]').forEach(r => { r.checked = r.value === 'portrait'; });
+  } else {
+    mmlPrintOpts.fontSize = 12;
+    try { localStorage.setItem('mmlFontSize', '12'); } catch (_) {}
+  }
+  mmlRefreshPrintSummary();
+  mmlRefreshPDFButtons();
+}
+
+async function loadMMLPrinters() {
+  const sel = document.getElementById('mmlPrinterSel');
+  if (!sel) return;
+  try {
+    if (typeof window.api?.getPrinters !== 'function') {
+      sel.innerHTML = '<option value="">System default (direct list unavailable)</option>';
+      return;
+    }
+    const res = await window.api.getPrinters();
+    if (!res?.success || !res.printers?.length) {
+      sel.innerHTML = '<option value="">System default (none listed)</option>';
+      return;
+    }
+    sel.innerHTML = res.printers.map(p =>
+      `<option value="${escapeHtml(p.name)}"${p.isDefault ? ' selected' : ''}>${escapeHtml(p.displayName || p.name)}${p.isDefault ? ' (default)' : ''}</option>`
+    ).join('');
+    mmlPrintOpts.printer = sel.value || '';
+    sel.onchange = () => { mmlPrintOpts.printer = sel.value; };
+  } catch (_) {
+    sel.innerHTML = '<option value="">System default (list failed)</option>';
+  }
+}
+
+async function previewMMLPrint() {
+  if (!reportData || reportData.length === 0) { showToast('No data to preview', 'warning'); return; }
   showLoading();
   try {
     const logo = await getPrintLogo();
-    const html = generateMMLHTML(logo);
+    const html = generateMMLHTML(logo, mmlPrintOpts);
     const printWin = window.open('', '_blank');
+    if (!printWin) { showToast('Popup blocked. Please allow popups, then try again.', 'error'); return; }
+    printWin.document.write(html);
+    printWin.document.close();
+    // No auto-print: staff reviews layout/paper, then prints (Ctrl+P) if OK.
+  } catch (e) { showToast('Preview failed: ' + e.message, 'error'); }
+  hideLoading();
+}
+
+async function exportMMLPrint() {
+  if (!reportData || reportData.length === 0) { showToast('No data to export', 'warning'); return; }
+  closeMMLPrintOptions();
+  showLoading();
+  try {
+    const logo = await getPrintLogo();
+    const html = generateMMLHTML(logo, mmlPrintOpts);
+    const printWin = window.open('', '_blank');
+    if (!printWin) { showToast('Popup blocked. Please allow popups, then try again.', 'error'); return; }
     printWin.document.write(html);
     printWin.document.close();
     printWin.onload = function() {
+      printWin.focus();
       printWin.print();
     };
+    // NOTE: window.print() opens the OS print dialog. Paper size, margins and
+    // orientation there are owned by the printer driver — the document's @page
+    // rule pre-selects the chosen size, but staff must confirm it in the dialog.
   } catch (e) { showToast('Print failed: ' + e.message, 'error'); }
+  hideLoading();
+}
+
+async function silentMMLPrint() {
+  if (!reportData || reportData.length === 0) { showToast('No data to print', 'warning'); return; }
+  if (typeof window.api?.silentPrint !== 'function') {
+    showToast('Silent printing is unavailable in this build — use Print (dialog).', 'warning');
+    return;
+  }
+  const printer = document.getElementById('mmlPrinterSel')?.value || mmlPrintOpts.printer || '';
+  if (!printer) { showToast('No printer selected for silent print.', 'warning'); return; }
+  const def = MML_PAPER_SIZES[mmlPrintOpts.paper] || MML_PAPER_SIZES.long;
+  showLoading();
+  try {
+    const logo = await getPrintLogo();
+    const html = generateMMLHTML(logo, mmlPrintOpts);
+    const res = await window.api.silentPrint(html, {
+      deviceName: printer,
+      widthMicrons: Math.round(def.widthMm * 1000),
+      heightMicrons: Math.round(def.heightMm * 1000),
+      landscape: mmlPrintOpts.orientation === 'landscape'
+    });
+    if (!res?.success) {
+      showToast('Silent print failed: ' + (res?.error || 'unknown error') + '. Try another size or Print (dialog).', 'error');
+      return;
+    }
+    closeMMLPrintOptions();
+    showToast('Sent to printer: ' + printer);
+  } catch (e) { showToast('Silent print failed: ' + e.message + '. Try another size or Print (dialog).', 'error'); }
   hideLoading();
 }
 
 function exportMMLCSV() {
   if (!reportData || reportData.length === 0) { showToast('No data to export', 'warning'); return; }
-  const monthName = MONTHS[parseInt(mmlFilters.month) - 1] || 'Unknown';
-  const headers = ['No.','Member\'s Name','Address','AF No.','Renewal Date','Balance','Deposit','Signature'];
+  const headers = ['No.','Member\'s Name','Address','AF No.','Renewal Date','Sales Coordinator','Balance','Deposit','Signature'];
   const csv = [headers.join(',')];
   const rows = mmlBuildRows();
   rows.forEach(r => {
     csv.push([
       r.num, r.name, r.address,
-      r.afno, r.renewal_date, r.balance, '', ''
+      r.afno, r.renewal_date, r.sc, r.balance, '', ''
     ].map(csvCell).join(','));
   });
   const blob = new Blob([csv.join('\n')], { type: 'text/csv' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `MemberMasterList_${monthName}_${mmlFilters.year}.csv`;
+  a.download = `MemberMasterList_${mmlFileLabel()}.csv`;
   a.click();
   URL.revokeObjectURL(url);
   showToast('CSV exported');
@@ -2334,12 +2681,12 @@ async function exportMMLExcel() {
       'Address': r.address,
       'AF No.': r.afno,
       'Renewal Date': r.renewal_date,
+      'Sales Coordinator': r.sc,
       'Balance': r.balance,
       'Deposit': '',
       'Signature': ''
     }));
-    const monthName = MONTHS[parseInt(mmlFilters.month) - 1] || 'Unknown';
-    const result = await window.api.exportExcel(exportData, `MemberMasterList_${monthName}_${mmlFilters.year}.xlsx`);
+    const result = await window.api.exportExcel(exportData, `MemberMasterList_${mmlFileLabel()}.xlsx`);
     if (!result.success) { showToast('Excel Export Failed: ' + result.error, 'error'); return; }
     const blob = new Blob([new Uint8Array(result.data)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     const url = URL.createObjectURL(blob);
@@ -2506,16 +2853,16 @@ function generateRFRHTML(logoUrl, orientation) {
 
   const isLandscape = orientation === 'landscape';
   const pageSize = isLandscape ? 'Legal landscape' : 'A4 portrait';
-  const fontSize = isLandscape ? '8pt' : '7.5pt';
-  const headerFontSize = isLandscape ? '7.5pt' : '7pt';
+  const fontSize = '12pt';
+  const headerFontSize = '12pt';
 
   const logoHtml = logoUrl ? `<img src="${logoUrl}" style="height:55px;width:auto;display:block;margin:0 auto 6px">` : '';
 
   return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Ready for Renewal</title>
 <style>
-  @page { size: ${pageSize}; margin: 15mm 15mm 20mm 15mm;
-    @bottom-center { content: "Page " counter(page) " of " counter(pages); font-size: 8pt; color: #888; font-family: 'Segoe UI', Arial, sans-serif; }
+  @page { size: ${pageSize}; margin: 12.7mm;
+    @bottom-center { content: "Page " counter(page) " of " counter(pages); font-size: 12pt; color: #888; font-family: 'Times New Roman', Times, serif; }
   }
   @media print {
     html, body { width: 100%; }
@@ -2526,31 +2873,31 @@ function generateRFRHTML(logoUrl, orientation) {
     tr { page-break-inside: avoid; }
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { font-family: 'Segoe UI', 'Arial', 'Helvetica', sans-serif; font-size: ${fontSize}; line-height: 1.35; color: #1e1e1e; }
+  body { font-family: 'Times New Roman', Times, serif; font-size: 12pt; line-height: 1.35; color: #1e1e1e; }
   .report-header { text-align: center; margin-bottom: 8px; padding-bottom: 6px; }
   .report-header .org-name { font-size: 12pt; font-weight: 800; letter-spacing: 1.5px; color: #000; text-transform: uppercase; }
-  .report-header .org-address { font-size: 8pt; color: #444; margin-top: 2px; }
-  .report-header .sec-reg { font-size: 7pt; color: #555; margin-top: 1px; }
+  .report-header .org-address { font-size: 12pt; color: #444; margin-top: 2px; }
+  .report-header .sec-reg { font-size: 12pt; color: #555; margin-top: 1px; }
   .report-title { text-align: center; margin: 4px 0; }
-  .report-title h1 { font-size: 11pt; font-weight: 700; text-transform: uppercase; color: #000; letter-spacing: 0.5px; }
-  .report-title h2 { font-size: 9pt; font-weight: 600; color: #333; margin-top: 2px; }
-  .report-meta { display: flex; justify-content: space-between; font-size: 7pt; color: #555; margin-bottom: 6px; padding: 3px 0; border-bottom: 1px solid #ccc; }
-  table { width: 100%; border-collapse: collapse; font-size: ${fontSize}; }
-  th { background: #1e1e1e; color: #fff; padding: 5px 4px; font-weight: 600; font-size: ${headerFontSize}; text-align: center; border: 0.5px solid #333; text-transform: uppercase; letter-spacing: 0.2px; }
-  td { padding: 3px 4px; border: 0.5px solid #999; vertical-align: middle; }
+  .report-title h1 { font-size: 12pt; font-weight: 700; text-transform: uppercase; color: #000; letter-spacing: 0.5px; }
+  .report-title h2 { font-size: 12pt; font-weight: 600; color: #333; margin-top: 2px; }
+  .report-meta { display: flex; justify-content: space-between; font-size: 12pt; color: #555; margin-bottom: 6px; padding: 3px 0; border-bottom: 1px solid #ccc; }
+  table { width: 100%; border-collapse: collapse; font-size: 12pt; }
+  th { background: #1e1e1e; color: #fff; padding: 5px 4px; font-weight: 700; font-size: 12pt; text-align: center; border: 0.5px solid #333; text-transform: uppercase; letter-spacing: 0.2px; }
+  td { padding: 3px 4px; border: 0.5px solid #999; vertical-align: middle; font-size: 12pt; }
   tr:nth-child(even) td { background: #f9f9f9; }
   .c { text-align: center; }
   .r { text-align: right; padding-right: 6px; }
   .text-danger { color: #dc2626; font-weight: 600; }
   .text-warning { color: #d97706; font-weight: 600; }
-  .badge { padding: 2px 6px; border-radius: 4px; font-size: 6pt; font-weight: 600; text-transform: uppercase; }
+  .badge { padding: 2px 6px; border-radius: 4px; font-size: 12pt; font-weight: 600; text-transform: uppercase; }
   .badge-orange { background: #fed7aa; color: #c2410c; }
   .report-footer { margin-top: 16px; padding-top: 8px; }
   .report-footer .signature-area { display: flex; justify-content: space-between; margin-top: 20px; padding: 0 10px; }
   .report-footer .signature-box { text-align: center; min-width: 180px; }
   .report-footer .signature-box .line { width: 100%; border-top: 1px solid #000; margin-top: 36px; }
-  .report-footer .signature-box .label { font-size: 7.5pt; color: #333; margin-top: 4px; font-weight: 600; }
-  .footer-note { text-align: center; font-size: 6.5pt; color: #999; margin-top: 10px; }
+  .report-footer .signature-box .label { font-size: 12pt; color: #333; margin-top: 4px; font-weight: 600; }
+  .footer-note { text-align: center; font-size: 12pt; color: #999; margin-top: 10px; }
 </style></head><body>
 <div class="report-header">
   ${logoHtml}
@@ -2749,16 +3096,16 @@ function generateDFMHTML(logoUrl, orientation) {
 
   const isLandscape = orientation === 'landscape';
   const pageSize = isLandscape ? 'Legal landscape' : 'A4 portrait';
-  const fontSize = isLandscape ? '8pt' : '7.5pt';
-  const headerFontSize = isLandscape ? '7.5pt' : '7pt';
+  const fontSize = '12pt';
+  const headerFontSize = '12pt';
 
   const logoHtml = logoUrl ? `<img src="${logoUrl}" style="height:55px;width:auto;display:block;margin:0 auto 6px">` : '';
 
   return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Due for MSC</title>
 <style>
-  @page { size: ${pageSize}; margin: 15mm 15mm 20mm 15mm;
-    @bottom-center { content: "Page " counter(page) " of " counter(pages); font-size: 8pt; color: #888; font-family: 'Segoe UI', Arial, sans-serif; }
+  @page { size: ${pageSize}; margin: 12.7mm;
+    @bottom-center { content: "Page " counter(page) " of " counter(pages); font-size: 12pt; color: #888; font-family: 'Times New Roman', Times, serif; }
   }
   @media print {
     html, body { width: 100%; }
@@ -2769,30 +3116,30 @@ function generateDFMHTML(logoUrl, orientation) {
     tr { page-break-inside: avoid; }
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { font-family: 'Segoe UI', 'Arial', 'Helvetica', sans-serif; font-size: ${fontSize}; line-height: 1.35; color: #1e1e1e; }
+  body { font-family: 'Times New Roman', Times, serif; font-size: 12pt; line-height: 1.35; color: #1e1e1e; }
   .report-header { text-align: center; margin-bottom: 8px; padding-bottom: 6px; }
   .report-header .org-name { font-size: 12pt; font-weight: 800; letter-spacing: 1.5px; color: #000; text-transform: uppercase; }
-  .report-header .org-address { font-size: 8pt; color: #444; margin-top: 2px; }
-  .report-header .sec-reg { font-size: 7pt; color: #555; margin-top: 1px; }
+  .report-header .org-address { font-size: 12pt; color: #444; margin-top: 2px; }
+  .report-header .sec-reg { font-size: 12pt; color: #555; margin-top: 1px; }
   .report-title { text-align: center; margin: 4px 0; }
-  .report-title h1 { font-size: 11pt; font-weight: 700; text-transform: uppercase; color: #000; letter-spacing: 0.5px; }
-  .report-title h2 { font-size: 9pt; font-weight: 600; color: #333; margin-top: 2px; }
-  .report-meta { display: flex; justify-content: space-between; font-size: 7pt; color: #555; margin-bottom: 6px; padding: 3px 0; border-bottom: 1px solid #ccc; }
-  table { width: 100%; border-collapse: collapse; font-size: ${fontSize}; }
-  th { background: #1e1e1e; color: #fff; padding: 5px 4px; font-weight: 600; font-size: ${headerFontSize}; text-align: center; border: 0.5px solid #333; text-transform: uppercase; letter-spacing: 0.2px; }
-  td { padding: 3px 4px; border: 0.5px solid #999; vertical-align: middle; }
+  .report-title h1 { font-size: 12pt; font-weight: 700; text-transform: uppercase; color: #000; letter-spacing: 0.5px; }
+  .report-title h2 { font-size: 12pt; font-weight: 600; color: #333; margin-top: 2px; }
+  .report-meta { display: flex; justify-content: space-between; font-size: 12pt; color: #555; margin-bottom: 6px; padding: 3px 0; border-bottom: 1px solid #ccc; }
+  table { width: 100%; border-collapse: collapse; font-size: 12pt; }
+  th { background: #1e1e1e; color: #fff; padding: 5px 4px; font-weight: 700; font-size: 12pt; text-align: center; border: 0.5px solid #333; text-transform: uppercase; letter-spacing: 0.2px; }
+  td { padding: 3px 4px; border: 0.5px solid #999; vertical-align: middle; font-size: 12pt; }
   tr:nth-child(even) td { background: #f9f9f9; }
   .c { text-align: center; }
   .r { text-align: right; padding-right: 6px; }
   .text-danger { color: #dc2626; font-weight: 600; }
-  .badge { padding: 2px 6px; border-radius: 4px; font-size: 6pt; font-weight: 600; text-transform: uppercase; }
+  .badge { padding: 2px 6px; border-radius: 4px; font-size: 12pt; font-weight: 600; text-transform: uppercase; }
   .badge-red { background: #fecaca; color: #b91c1c; }
   .report-footer { margin-top: 16px; padding-top: 8px; }
   .report-footer .signature-area { display: flex; justify-content: space-between; margin-top: 20px; padding: 0 10px; }
   .report-footer .signature-box { text-align: center; min-width: 180px; }
   .report-footer .signature-box .line { width: 100%; border-top: 1px solid #000; margin-top: 36px; }
-  .report-footer .signature-box .label { font-size: 7.5pt; color: #333; margin-top: 4px; font-weight: 600; }
-  .footer-note { text-align: center; font-size: 6.5pt; color: #999; margin-top: 10px; }
+  .report-footer .signature-box .label { font-size: 12pt; color: #333; margin-top: 4px; font-weight: 600; }
+  .footer-note { text-align: center; font-size: 12pt; color: #999; margin-top: 10px; }
 </style></head><body>
 <div class="report-header">
   ${logoHtml}

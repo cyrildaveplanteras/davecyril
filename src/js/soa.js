@@ -445,32 +445,32 @@ async function printStatement() {
     <html><head><title>SOA - ${escapeHtml(member.full_name)}</title>
     <style>
       * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { font-family: 'Segoe UI', -apple-system, sans-serif; padding: 30px; color: #1E293B; }
+      body { font-family: 'Times New Roman', Times, serif; font-size: 12pt; padding: 30px; color: #1E293B; }
       .print-header { margin-bottom: 24px; border-bottom: 2px solid #16A34A; padding-bottom: 16px; }
       .print-header-inner { display: flex; align-items: center; justify-content: center; gap: 16px; }
       .print-header img { width: 55px; height: 55px; }
       .print-header-text { text-align: left; }
-      .print-header-text h1 { color: #16A34A; font-size: 20px; letter-spacing: 1px; margin: 0; }
-      .print-header-text h2 { color: #1F2937; font-size: 16px; font-weight: 600; margin: 2px 0 0 0; }
-      .print-header-text p { color: #6B7280; font-size: 12px; margin: 2px 0 0 0; }
-      .section-title { font-size: 14px; font-weight: 700; color: #16A34A; margin-bottom: 12px; border-bottom: 1px solid #E5E7EB; padding-bottom: 6px; }
-      .info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 24px; margin-bottom: 20px; font-size: 12px; }
+      .print-header-text h1 { color: #16A34A; font-size: 12pt; font-weight: 700; letter-spacing: 1px; margin: 0; }
+      .print-header-text h2 { color: #1F2937; font-size: 12pt; font-weight: 700; margin: 2px 0 0 0; }
+      .print-header-text p { color: #6B7280; font-size: 12pt; margin: 2px 0 0 0; }
+      .section-title { font-size: 12pt; font-weight: 700; color: #16A34A; margin-bottom: 12px; border-bottom: 1px solid #E5E7EB; padding-bottom: 6px; }
+      .info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 24px; margin-bottom: 20px; font-size: 12pt; }
       .info-grid .field { display: flex; }
       .info-grid .label { color: #64748B; min-width: 120px; font-weight: 500; }
       .info-grid .value { color: #1E293B; font-weight: 600; }
-      table { width: 100%; border-collapse: collapse; font-size: 11px; margin-bottom: 20px; }
-      th { background: #F8FAFC; padding: 8px 10px; text-align: left; font-weight: 600; color: #6B7280; text-transform: uppercase; letter-spacing: 0.3px; border-bottom: 2px solid #E5E7EB; font-size: 10px; }
-      td { padding: 7px 10px; border-bottom: 1px solid #E5E7EB; color: #1F2937; }
+      table { width: 100%; border-collapse: collapse; font-size: 12pt; margin-bottom: 20px; }
+      th { background: #F8FAFC; padding: 8px 10px; text-align: left; font-weight: 700; color: #6B7280; text-transform: uppercase; letter-spacing: 0.3px; border-bottom: 2px solid #E5E7EB; font-size: 12pt; }
+      td { padding: 7px 10px; border-bottom: 1px solid #E5E7EB; color: #1F2937; font-size: 12pt; }
       tr:nth-child(even) td { background: #F8FAFC; }
       .text-right { text-align: right; }
-      .badge-print { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 10px; font-weight: 600; background: #D1FAE5; color: #065F46; }
+      .badge-print { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12pt; font-weight: 600; background: #D1FAE5; color: #065F46; }
       .deaths-grid { display: flex; gap: 16px; margin-bottom: 20px; }
       .death-stat { flex: 1; text-align: center; padding: 12px; background: #F8FAFC; border-radius: 8px; }
-      .death-stat .num { font-size: 22px; font-weight: 700; color: #16A34A; }
-      .death-stat .lbl { font-size: 11px; color: #6B7280; margin-top: 2px; }
+      .death-stat .num { font-size: 12pt; font-weight: 700; color: #16A34A; }
+      .death-stat .lbl { font-size: 12pt; color: #6B7280; margin-top: 2px; }
       .print-footer { text-align: center; margin-top: 32px; padding-top: 16px; border-top: 1px solid #E5E7EB; }
-      .print-footer p { font-size: 11px; color: #9CA3AF; margin-bottom: 2px; }
-      @media print { body { padding: 20px; } @page { size: A4 portrait; margin: 15mm 20mm; } }
+      .print-footer p { font-size: 12pt; color: #9CA3AF; margin-bottom: 2px; }
+      @media print { body { padding: 20px; } @page { size: A4 portrait; margin: 12.7mm; } }
     </style></head><body>
     <div class="print-header">
       <div class="print-header-inner">
@@ -567,32 +567,32 @@ async function exportSOAPDF() {
 <html><head><meta charset="utf-8"><title>${escapeHtml(filename)}</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { font-family: 'Segoe UI', -apple-system, sans-serif; padding: 40px; color: #1F2937; }
+  body { font-family: 'Times New Roman', Times, serif; font-size: 12pt; padding: 40px; color: #1F2937; }
   .header { margin-bottom: 32px; border-bottom: 2px solid #16A34A; padding-bottom: 20px; }
   .header-inner { display: flex; align-items: center; justify-content: center; gap: 16px; }
   .header img { width: 55px; height: 55px; }
   .header-text { text-align: left; }
-  .header-text h1 { color: #16A34A; font-size: 22px; letter-spacing: 1px; margin: 0; }
-  .header-text h2 { color: #1F2937; font-size: 16px; font-weight: 600; margin: 2px 0 0 0; }
-  .header-text p { color: #6B7280; font-size: 12px; margin: 2px 0 0 0; }
-  .section-title { font-size: 14px; font-weight: 700; color: #16A34A; margin-bottom: 16px; border-bottom: 1px solid #E5E7EB; padding-bottom: 8px; margin-top: 24px; }
-  .info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 32px; margin-bottom: 24px; font-size: 12px; }
+  .header-text h1 { color: #16A34A; font-size: 12pt; font-weight: 700; letter-spacing: 1px; margin: 0; }
+  .header-text h2 { color: #1F2937; font-size: 12pt; font-weight: 700; margin: 2px 0 0 0; }
+  .header-text p { color: #6B7280; font-size: 12pt; margin: 2px 0 0 0; }
+  .section-title { font-size: 12pt; font-weight: 700; color: #16A34A; margin-bottom: 16px; border-bottom: 1px solid #E5E7EB; padding-bottom: 8px; margin-top: 24px; }
+  .info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 32px; margin-bottom: 24px; font-size: 12pt; }
   .info-grid .field { display: flex; padding: 4px 0; border-bottom: 1px solid #F8FAFC; }
   .info-grid .label { color: #6B7280; min-width: 130px; font-weight: 500; }
   .info-grid .value { color: #1F2937; font-weight: 600; }
-  table { width: 100%; border-collapse: collapse; font-size: 10px; margin-bottom: 24px; }
-  th { background: #F8FAFC; padding: 8px 10px; text-align: left; font-weight: 600; color: #6B7280; text-transform: uppercase; letter-spacing: 0.3px; border-bottom: 2px solid #E5E7EB; font-size: 9px; }
-  td { padding: 6px 10px; border-bottom: 1px solid #E5E7EB; color: #1F2937; }
+  table { width: 100%; border-collapse: collapse; font-size: 12pt; margin-bottom: 24px; }
+  th { background: #F8FAFC; padding: 8px 10px; text-align: left; font-weight: 700; color: #6B7280; text-transform: uppercase; letter-spacing: 0.3px; border-bottom: 2px solid #E5E7EB; font-size: 12pt; }
+  td { padding: 6px 10px; border-bottom: 1px solid #E5E7EB; color: #1F2937; font-size: 12pt; }
   tr:nth-child(even) td { background: #F8FAFC; }
   .text-right { text-align: right; }
-  .badge-print { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 9px; font-weight: 600; background: #D1FAE5; color: #065F46; }
+  .badge-print { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12pt; font-weight: 600; background: #D1FAE5; color: #065F46; }
   .deaths { display: flex; gap: 20px; margin-bottom: 24px; }
   .death-stat { flex: 1; text-align: center; padding: 16px; background: #F8FAFC; border-radius: 8px; border: 1px solid #E5E7EB; }
-  .death-stat .num { font-size: 24px; font-weight: 700; color: #16A34A; }
-  .death-stat .lbl { font-size: 11px; color: #6B7280; margin-top: 4px; }
+  .death-stat .num { font-size: 12pt; font-weight: 700; color: #16A34A; }
+  .death-stat .lbl { font-size: 12pt; color: #6B7280; margin-top: 4px; }
   .footer { text-align: center; margin-top: 40px; padding-top: 20px; border-top: 1px solid #E5E7EB; }
-  .footer p { font-size: 11px; color: #9CA3AF; margin-bottom: 2px; }
-  @page { size: A4 portrait; margin: 15mm 20mm; }
+  .footer p { font-size: 12pt; color: #9CA3AF; margin-bottom: 2px; }
+  @page { size: A4 portrait; margin: 12.7mm; }
 </style></head><body>
 <div class="header">
   <div class="header-inner">
