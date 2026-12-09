@@ -426,11 +426,17 @@ function renderUserRow(u) {
   const canManage = me.role === 'Admin';
   const isSelf = String(me.id) === String(u.Id);
   const targetIsAdmin = u.Role === 'Admin';
-  // Branch Managers cannot modify Admin accounts
-  const blockedByRole = me.role === 'Branch Manager' && targetIsAdmin && !isSelf;
 
-  const editDisabled = blockedByRole ? 'disabled title="Cannot modify Admin accounts"' : '';
+  // Every user-management IPC handler is Admin-only. Keep the row actions in
+  // sync so non-Admins never trigger a button that is guaranteed to fail.
+  const editDisabled = canManage ? '' : 'disabled title="Admin only"';
   const deleteDisabled = !canManage || isSelf || targetIsAdmin ? 'disabled title="Admin only"' : '';
+  // The server refuses to deactivate/lock the account that is currently logged
+  // in; reflect that in the row so the button never triggers a guaranteed error.
+  const activateDisabled = isSelf ? 'disabled title="Cannot change your own account status"' : editDisabled;
+  // Self-service password changes belong in the Change Password form; the
+  // admin reset flow issues a temporary password and ends the current session.
+  const resetDisabled = isSelf ? 'disabled title="Use Change Password instead"' : editDisabled;
   const activateLabel = status === 'Active' ? 'Deactivate' : (status === 'Locked' ? 'Unlock' : 'Activate');
   const activateAction = status === 'Active' ? 'deactivate' : (status === 'Locked' ? 'unlock' : 'activate');
 
@@ -454,8 +460,8 @@ function renderUserRow(u) {
     <td class="text-right">
       <div class="row-actions">
         <button class="btn btn-primary btn-sm" onclick="openUserDrawer(${u.Id})" ${editDisabled}>Edit</button>
-        <button class="btn btn-secondary btn-sm" onclick="confirmUserAction(${u.Id}, '${activateAction}')" ${editDisabled}>${activateLabel}</button>
-        <button class="btn btn-outline btn-sm" onclick="resetUserPassword(${u.Id})" ${editDisabled}>Reset Password</button>
+        <button class="btn btn-secondary btn-sm" onclick="confirmUserAction(${u.Id}, '${activateAction}')" ${activateDisabled}>${activateLabel}</button>
+        <button class="btn btn-outline btn-sm" onclick="resetUserPassword(${u.Id})" ${resetDisabled}>Reset Password</button>
         <button class="btn btn-danger btn-sm" onclick="confirmUserAction(${u.Id}, 'delete')" ${deleteDisabled}>Delete</button>
       </div>
     </td>
@@ -1175,7 +1181,8 @@ async function confirmRestore() {
   hideLoading();
   restoreFilePath = null;
   if (result.success) {
-    showToast('Database restored successfully. Reloading to apply changes…', 'success', 2500);
+    const snapshot = result.safetyBackup ? ` Pre-restore snapshot: ${result.safetyBackup}` : '';
+    showToast('Database restored successfully.' + snapshot, 'success', 4000);
     // The main process reloads the window automatically; this is a fallback in
     // case the reload signal is missed.
     setTimeout(() => { try { window.location.reload(); } catch (_) {} }, 2600);

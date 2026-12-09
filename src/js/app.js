@@ -70,6 +70,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     return;
   }
 
+  // A user whose password was reset must replace it before touching any other
+  // page. authGuard enforces this in the main process too; this redirect keeps
+  // the UI from showing a dashboard full of "password change required" errors.
+  if (user.mustChangePassword) {
+    window.location.href = 'login.html';
+    return;
+  }
+
   const role = user.role || 'Encoder';
   const allowed = rolePages[role] || rolePages.Encoder;
 

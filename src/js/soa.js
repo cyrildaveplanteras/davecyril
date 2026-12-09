@@ -480,7 +480,7 @@ async function loadSOATransactions() {
     // Add death deduction rows after remittance rows (only on first page to avoid duplication across pagination)
     const showDeathRows = soaTransactionState.page === 1;
     const deathRows = showDeathRows ? (currentSOADeathDeductions || []).map(dd => {
-      const deathDate = dd.DateOfDeath ? formatDate(new Date(dd.DateOfDeath)) : (dd.DeductedAt ? new Date(dd.DeductedAt).toISOString().split('T')[0] : '-');
+      const deathDate = dd.DateOfDeath ? formatDate(new Date(dd.DateOfDeath)) : (dd.DeductedAt ? fmtLocalDate(dd.DeductedAt) : '-');
       const cause = dd.CauseOfDeath || 'Death Benefit';
       return `
         <tr>
@@ -597,7 +597,7 @@ async function printStatement() {
 
     // Death deduction rows
     const deathRows = (currentSOADeathDeductions || []).map(dd => {
-      const deathDate = dd.DateOfDeath ? formatDate(new Date(dd.DateOfDeath)) : (dd.DeductedAt ? new Date(dd.DeductedAt).toISOString().split('T')[0] : '-');
+      const deathDate = dd.DateOfDeath ? formatDate(new Date(dd.DateOfDeath)) : (dd.DeductedAt ? fmtLocalDate(dd.DeductedAt) : '-');
       const cause = dd.CauseOfDeath || 'Death Benefit';
       return `
         <tr>
@@ -765,7 +765,7 @@ try {
 
       // Death deduction rows
       const deathRows = (currentSOADeathDeductions || []).map(dd => {
-        const deathDate = dd.DateOfDeath ? formatDate(new Date(dd.DateOfDeath)) : (dd.DeductedAt ? new Date(dd.DeductedAt).toISOString().split('T')[0] : '-');
+        const deathDate = dd.DateOfDeath ? formatDate(new Date(dd.DateOfDeath)) : (dd.DeductedAt ? fmtLocalDate(dd.DeductedAt) : '-');
         const cause = dd.CauseOfDeath || 'Death Benefit';
         return `
           <tr>

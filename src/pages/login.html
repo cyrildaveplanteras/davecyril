@@ -269,7 +269,6 @@
     async function handleLogin() {
       const username = usernameInput.value.trim();
       const password = passwordInput.value;
-      const userAgent = navigator.userAgent || '';
 
       // Clear previous errors
       usernameError.textContent = '';
@@ -303,7 +302,10 @@
           new Promise((_, reject) => setTimeout(() => reject(new Error('LOGIN_TIMEOUT')), 25000))
         ]);
         if (result.success) {
-          const userData = { ...result.user, mustChangePassword: result.mustChangePassword || false };
+          const userData = {
+            ...result.user,
+            mustChangePassword: !!(result.user && result.user.mustChangePassword) || !!result.mustChangePassword
+          };
           sessionStorage.setItem('currentUser', JSON.stringify(userData));
           // Successful logins are audited server-side in auth:login (identity
           // derived from the DB row). Do not log a second time here.
@@ -317,7 +319,8 @@
             window.location.href = 'main.html';
           }
         } else {
-          try { await window.api.logActivity(null, 'Login', 'Failed login attempt for user "' + username + '": ' + result.error, '', userAgent, 'Failed'); } catch (_) {}
+          // Failed attempts are already audited server-side by auth:login; do
+          // not write a second, differently-labelled row from here.
           showError(result.error || 'Invalid username or password.');
           loginCard.classList.add('login-card--shake');
           loginBtn.disabled = false;
@@ -332,7 +335,6 @@
         if (err && err.message === 'LOGIN_TIMEOUT') {
           message = 'Login is not responding. The database may be down or starting up. Please wait a minute and try again.';
         }
-        try { await window.api.logActivity(null, 'Login', 'Failed login attempt for user "' + username + '": ' + message, '', userAgent, 'Failed'); } catch (_) {}
         showError(message);
         loginBtn.disabled = false;
         loginBtn.classList.remove('loading');
@@ -443,6 +445,28 @@
         btn.disabled = false;
       }
     });
+
+    // If an authenticated user with a pending password change is sent back
+    // here (for example main.html refused to load), resume the change form
+    // instead of asking them to log in again. Verify the main-process session
+    // first so a stale window cache cannot hide the login form behind a dead
+    // session.
+    (async function resumePendingPasswordChange() {
+      try {
+        const cached = JSON.parse(sessionStorage.getItem('currentUser') || 'null');
+        if (!cached || !cached.mustChangePassword || !cached.id) return;
+        const me = await window.api.me();
+        if (!me || !me.success || !me.user || String(me.user.id) !== String(cached.id)) {
+          sessionStorage.removeItem('currentUser');
+          return;
+        }
+        pendingUser = cached;
+        pendingCurrentPassword = '';
+        document.getElementById('loginForm').style.display = 'none';
+        document.getElementById('mustChangeSection').style.display = 'block';
+        document.getElementById('newPassword').focus();
+      } catch (_) { /* ignore malformed session cache */ }
+    })();
   </script>
 </body>
 </html>

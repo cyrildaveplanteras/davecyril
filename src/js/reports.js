@@ -44,7 +44,7 @@ const MEMBER_LIST_COLUMNS = [
   { key: 'address', label: 'Address', get: m => m.address || m.complete_address || [m.sitio, m.barangay_name, m.municipality_name, m.province_name].filter(Boolean).join(', ') },
   { key: 'af_no', label: 'AF No.' },
   { key: 'contact_no', label: 'Contact No.' },
-  { key: 'msc', label: 'MSC' },
+  { key: 'computed_balance', label: 'MSC' },
   { key: 'member_status', label: 'Status' },
   { key: 'membership', label: 'Membership', get: m => formatReportMembership(m.membership_status, m.honorary_years_completed) }
 ];
@@ -59,8 +59,8 @@ function memberListReportExportRows() {
         row[col.label] = idx + 1;
       } else if (col.get) {
         row[col.label] = col.get(m);
-      } else if (col.key === 'msc') {
-        const raw = m.msc;
+      } else if (col.key === 'computed_balance') {
+        const raw = m.computed_balance;
         const n = Number(raw);
         row[col.label] = raw === null || raw === undefined || raw === '' || !Number.isFinite(n) ? '' : n;
       } else {
@@ -619,7 +619,7 @@ async function generateReport(type) {
           if (col.get) return `<td>${escapeHtml(String(col.get(row)))}</td>`;
           const val = row[col.key];
           if (val === null || val === undefined) return '<td></td>';
-          if (col.key === 'msc') {
+          if (col.key === 'computed_balance') {
             const n = Number(val);
             return `<td class="text-right">${Number.isFinite(n) ? n.toFixed(2) : escapeHtml(String(val))}</td>`;
           }

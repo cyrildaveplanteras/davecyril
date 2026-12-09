@@ -26,7 +26,7 @@ const sandbox = {
 };
 vm.createContext(sandbox);
 vm.runInContext(utilsSrc, sandbox);
-const { escapeHtml, csvCell } = sandbox;
+const { escapeHtml, csvCell, fmtLocalDate } = sandbox;
 
 console.log('\n[escapeHtml]');
 check('escapes script tags', escapeHtml('<img src=x onerror=alert(1)>') === '&lt;img src=x onerror=alert(1)&gt;');
@@ -45,6 +45,14 @@ check('quotes commas (RFC 4180)', csvCell('Dela Cruz, Juan') === '"Dela Cruz, Ju
 check('doubles embedded quotes', csvCell('say "hi", ok') === '"say ""hi"", ok"');
 check('null -> empty', csvCell(null) === '');
 check('number passthrough', csvCell(350) === '350');
+
+console.log('\n[local dates]');
+check('local midnight stays on the same calendar day',
+  fmtLocalDate(new Date(2026, 0, 15, 0, 30)) === '2026-01-15',
+  fmtLocalDate(new Date(2026, 0, 15, 0, 30)));
+check('local timestamp string keeps its date part',
+  fmtLocalDate('2026-01-15T00:30:00') === '2026-01-15',
+  fmtLocalDate('2026-01-15T00:30:00'));
 
 // ---------------------------------------------------------------------------
 // 2. HTML sinks escape database values
@@ -145,7 +153,80 @@ check('backup tab hidden from non-Admins', /isSuperAdmin \? `<div class="tab-con
 check('backup file picker is Admin-only', /dialog:openFile[\s\S]{0,120}authGuard\(event, \['Admin'\]\)/.test(mainSrc), 'dialog:openFile must require Admin');
 
 // ---------------------------------------------------------------------------
-// 6. settings.js avatar state machine (cancel must not drop the saved photo)
+// 6. Account recovery, restore safety, and local dates
+// ---------------------------------------------------------------------------
+console.log('\n[account recovery and restore safety]');
+check('password reset forces a password change',
+  /settings:resetPassword[\s\S]{0,1500}MustChangePassword = 1/.test(mainSrc),
+  'resetPassword must set MustChangePassword = 1');
+check('login page reads the nested mustChangePassword flag',
+  /result\.user\s*&&\s*result\.user\.mustChangePassword/.test(loginSrc),
+  'auth:login returns user.mustChangePassword');
+check('only Admin can change another user password',
+  /settings:changePassword[\s\S]{0,500}g\.session\.role !== 'Admin' && String\(g\.session\.userId\) !== String\(userId\)/.test(mainSrc),
+  'Branch Managers must not change other accounts');
+check('last-admin delete check ignores inactive admins',
+  /Role IN \('Admin','Branch Manager'\) AND IsActive = 1 AND IsLocked = 0 AND Id != \?/.test(mainSrc),
+  'deleteUser must count only active, unlocked admins');
+check('deleteUser blocks self-delete',
+  /settings:deleteUser[\s\S]{0,400}Number\(id\) === Number\(g\.session\.userId\)/.test(mainSrc),
+  'self-delete must be rejected');
+check('restore takes a pre-restore safety dump',
+  mainSrc.includes('pre-restore_') && /pgDumpPath[\s\S]{0,600}-Fc/.test(mainSrc),
+  'restore must dump before dropping the schema');
+check('restore cannot run twice at once',
+  /restoreInProgress/.test(mainSrc) && /claimedRestoreSlot/.test(mainSrc),
+  'a second restore must be rejected while the first is running');
+check('plain SQL restore stops on first error',
+  mainSrc.includes("'ON_ERROR_STOP=1'"),
+  'psql must abort on SQL errors');
+check('SOA dates use local calendar parts',
+  !read('src/js/soa.js').includes("toISOString().split('T')[0]"),
+  'DeductedAt must not use UTC toISOString');
+check('dashboard CSV filename uses local date',
+  read('src/js/dashboard.js').includes('member-records-${fmtLocalDate()}'),
+  'avoid UTC date shift in filename');
+check('non-Admins cannot see user action buttons',
+  !settingsPageSrc.includes('const blockedByRole'),
+  'user actions must be Admin-only in the UI');
+check('sessions carry the pending password-change flag',
+  /sessions\.set\(event\.sender\.id, \{[\s\S]{0,200}mustChangePassword/.test(mainSrc),
+  'auth:login must persist mustChangePassword in the session');
+check('main process blocks IPC until the password is changed',
+  /s\.mustChangePassword === true[\s\S]{0,160}allowMustChangePassword/.test(mainSrc),
+  'authGuard must gate handlers while a password change is pending');
+check('main page redirects a pending password change',
+  /if \(user\.mustChangePassword\)[\s\S]{0,120}login\.html/.test(read('src/js/app.js')),
+  'main.html must not render for a pending password change');
+check('admin cannot reset their own password from the user list',
+  /settings:resetPassword[\s\S]{0,700}Use Change Password to update your own password/.test(mainSrc),
+  'self reset must point at the Change Password form');
+
+// ---------------------------------------------------------------------------
+// 7. MSC columns use the live balance, not the static registration value
+// ---------------------------------------------------------------------------
+console.log('\n[MSC reporting]');
+const reportsSrc = read('src/js/reports.js');
+const dashboardSrc = read('src/js/dashboard.js');
+check('member-list reports show the live MSC balance',
+  /key:\s*'computed_balance',\s*label:\s*'MSC'/.test(reportsSrc) && !/key:\s*'msc',\s*label:\s*'MSC'/.test(reportsSrc),
+  'the MSC column must read computed_balance');
+check('dashboard member records show the live MSC balance',
+  /member\.computed_balance/.test(dashboardSrc) && !/member\.msc/.test(dashboardSrc),
+  'the dashboard MSC column and CSV must read computed_balance');
+check('filtered member list returns computed_balance',
+  /members:filtered-list[\s\S]{0,2500}computed_balance/.test(mainSrc),
+  'members:filtered-list must return the balance');
+const statusReportSql = ['Active', 'Inactive', 'Deceased'].every(s =>
+  mainSrc.includes(`SELECT m.*, \${MEMBER_MSC_AGGREGATE_BALANCE_SQL} as computed_balance FROM members m \${MEMBER_MSC_AGGREGATE_JOINS_SQL} WHERE m.member_status='${s}'`));
+check('active/inactive/deceased reports return computed_balance', statusReportSql,
+  'status member reports must return the balance');
+check('status reports pre-aggregate MSC balances instead of per-row subqueries',
+  /MEMBER_MSC_AGGREGATE_JOINS_SQL[\s\S]{0,900}GROUP BY rd\.MemberId[\s\S]{0,900}GROUP BY dd\.MemberId/.test(mainSrc),
+  'the full member reports must join grouped deposits/deductions for speed');
+
+// ---------------------------------------------------------------------------
+// 8. settings.js avatar state machine (cancel must not drop the saved photo)
 // ---------------------------------------------------------------------------
 console.log('\n[avatar state machine]');
 function makeEl(init) {

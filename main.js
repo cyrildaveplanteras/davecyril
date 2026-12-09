@@ -1009,6 +1009,49 @@ const WINDOW_MS = 10 * 60 * 1000;
 // Minimum monthly savings contribution (MSC) required for a Regular membership.
 const REQUIRED_MSC = BusinessRules.RULES.REQUIRED_MSC;
 
+// Canonical per-member MSC balance used by the Member List, SOA, Member Master
+// List, Due for MSC, Reports, and Dashboard. members.msc only stores the MSC
+// paid at registration (300 for every member in the current database); it is
+// not a live balance. Keep the formula in one place so every member-level MSC
+// column shows the same figure.
+const MEMBER_MSC_BALANCE_SQL = `(COALESCE((SELECT SUM(rd.MSC + COALESCE(rd.HDA,0))
+  FROM remittance_details rd JOIN remittances r ON rd.RemittanceId = r.Id
+  WHERE r.Status = 'Completed' AND (rd.MemberId = m.Id OR (rd.MemberId IS NULL AND rd.AFNo = m.af_no))),0)
+  - COALESCE((SELECT SUM(dd.Amount) FROM damayan_deductions dd WHERE dd.MemberId = m.Id),0)
+  - COALESCE((SELECT SUM(hd.Amount) FROM hda_deductions hd WHERE hd.MemberId = m.Id),0))`;
+
+// Aggregate form of MEMBER_MSC_BALANCE_SQL for reports that return every
+// member at once. The correlated form is exact but slow on the full Active
+// list because damayan_deductions has no MemberId index, so group once and
+// join. Both forms must always produce the same balance.
+const MEMBER_MSC_AGGREGATE_JOINS_SQL = `
+  LEFT JOIN (
+    SELECT rd.MemberId, SUM(rd.MSC + COALESCE(rd.HDA,0)) as total_msc
+    FROM remittance_details rd
+    JOIN remittances r ON rd.RemittanceId = r.Id
+    WHERE r.Status = 'Completed' AND rd.MemberId IS NOT NULL
+    GROUP BY rd.MemberId
+  ) msc_deposits ON msc_deposits.MemberId = m.Id
+  LEFT JOIN (
+    SELECT rd.AFNo, SUM(rd.MSC + COALESCE(rd.HDA,0)) as total_msc
+    FROM remittance_details rd
+    JOIN remittances r ON rd.RemittanceId = r.Id
+    WHERE r.Status = 'Completed' AND rd.MemberId IS NULL
+    GROUP BY rd.AFNo
+  ) msc_deposits_legacy ON msc_deposits_legacy.AFNo = m.af_no
+  LEFT JOIN (
+    SELECT dd.MemberId, SUM(dd.Amount) as total_ded
+    FROM damayan_deductions dd
+    GROUP BY dd.MemberId
+  ) damayan_ded ON damayan_ded.MemberId = m.Id
+  LEFT JOIN (
+    SELECT hd.MemberId, SUM(hd.Amount) as total_ded
+    FROM hda_deductions hd
+    GROUP BY hd.MemberId
+  ) hda_ded ON hda_ded.MemberId = m.Id`;
+const MEMBER_MSC_AGGREGATE_BALANCE_SQL = `(COALESCE(msc_deposits.total_msc,0) + COALESCE(msc_deposits_legacy.total_msc,0)
+  - COALESCE(damayan_ded.total_ded,0) - COALESCE(hda_ded.total_ded,0))`;
+
 // Central Sales Coordinator commission deducted from every qualifying remittance.
 // Approved business rule (two-tier): exactly ₱120 for MF = 350 and ₱100 for MF = 250.
 // Do not change.
@@ -1118,6 +1161,11 @@ function resetIpcRateLimit(event, handlerName) {
 // renderer cannot forge its own identity. User id/role are derived from here.
 const sessions = new Map();
 
+// Guard against a second settings:restore IPC call while the schema is being
+// dropped/replayed. Two concurrent restores would fight over the same database
+// and could overwrite each other's pre-restore snapshot.
+let restoreInProgress = false;
+
 function getSession(event) {
   if (!event || !event.sender) return null;
   return sessions.get(event.sender.id) || null;
@@ -1125,9 +1173,12 @@ function getSession(event) {
 
 // Returns { ok:true, session } when the caller has an active session (and role, if
 // given). Otherwise { ok:false, error }.
-function authGuard(event, roles) {
+function authGuard(event, roles, options) {
   const s = getSession(event);
   if (!s) return { ok: false, error: 'Not authenticated. Please log in again.' };
+  if (s.mustChangePassword === true && !(options && options.allowMustChangePassword)) {
+    return { ok: false, error: 'You must change your password before using the application.' };
+  }
   if (roles && roles.length > 0 && !roles.includes(s.role)) {
     return { ok: false, error: 'You do not have permission to perform this action.' };
   }
@@ -1197,7 +1248,12 @@ ipcMain.handle('auth:login', async (event, { username, password }) => {
     } catch (_) {}
 
     // Establish a server-side session keyed by this window's webContents
-    sessions.set(event.sender.id, { userId: user.Id, username: user.Username, role: user.Role });
+    sessions.set(event.sender.id, {
+      userId: user.Id,
+      username: user.Username,
+      role: user.Role,
+      mustChangePassword: user.MustChangePassword === 1 || user.MustChangePassword === true
+    });
 
     return {
       success: true,
@@ -2180,7 +2236,9 @@ ipcMain.handle('members:filtered-list', async (event, { regionId, municipalityId
     );
     const total = parseInt(countRows[0].total, 10) || 0;
     const [rows] = await pool.execute(
-      `SELECT m.Id, m.af_no, m.full_name, m.contact_no, m.msc, m.member_status, m.membership_status,
+      `SELECT m.Id, m.af_no, m.full_name, m.contact_no,
+        ${MEMBER_MSC_BALANCE_SQL} as computed_balance,
+        m.member_status, m.membership_status,
         m.honorary_years_completed,
         r.name as region_name,
         p.name as province_name,
@@ -3555,13 +3613,13 @@ ipcMain.handle('reports:get', async (event, { type, params }) => {
         queryParams = mmlParams;
         break;
       case 'active-members':
-        sql = "SELECT m.* FROM members m WHERE m.member_status='Active' ORDER BY m.full_name";
+        sql = `SELECT m.*, ${MEMBER_MSC_AGGREGATE_BALANCE_SQL} as computed_balance FROM members m ${MEMBER_MSC_AGGREGATE_JOINS_SQL} WHERE m.member_status='Active' ORDER BY m.full_name`;
         break;
       case 'inactive-members':
-        sql = "SELECT m.* FROM members m WHERE m.member_status='Inactive' ORDER BY m.full_name";
+        sql = `SELECT m.*, ${MEMBER_MSC_AGGREGATE_BALANCE_SQL} as computed_balance FROM members m ${MEMBER_MSC_AGGREGATE_JOINS_SQL} WHERE m.member_status='Inactive' ORDER BY m.full_name`;
         break;
       case 'deceased-members':
-        sql = "SELECT m.* FROM members m WHERE m.member_status='Deceased' ORDER BY m.full_name";
+        sql = `SELECT m.*, ${MEMBER_MSC_AGGREGATE_BALANCE_SQL} as computed_balance FROM members m ${MEMBER_MSC_AGGREGATE_JOINS_SQL} WHERE m.member_status='Deceased' ORDER BY m.full_name`;
         break;
       case 'monthly-remittance':
         sql = `SELECT r.RemittanceNo as RemittanceNo, r.DateDeposit as Date,
@@ -3958,6 +4016,15 @@ ipcMain.handle('settings:saveUser', async (event, { user }) => {
       // Prevent demoting/deactivating the last active administrator
       const [cur] = await pool.execute('SELECT Role, IsActive, IsLocked FROM users WHERE Id = ?', [user.Id]);
       if (cur.length > 0) {
+        // The main-process session caches the role from login. Do not let an
+        // administrator deactivate, lock, or demote their own account, because
+        // that would leave this window holding privileges the database no
+        // longer grants until the next logout.
+        if (Number(user.Id) === Number(g.session.userId)) {
+          if (!user.IsActive) return { success: false, error: 'You cannot deactivate your own account.' };
+          if (user.IsLocked) return { success: false, error: 'You cannot lock your own account.' };
+          if (user.Role !== cur[0].Role) return { success: false, error: 'You cannot change your own role.' };
+        }
         const curIsAdmin = cur[0].Role === 'Admin' || cur[0].Role === 'Branch Manager';
         const newIsAdmin = user.Role === 'Admin' || user.Role === 'Branch Manager';
         const newActive = user.IsActive ? 1 : 0;
@@ -4019,6 +4086,9 @@ ipcMain.handle('settings:toggleUser', async (event, { id, isActive, isLocked }) 
     if (locked) return locked;
     const [u] = await pool.execute('SELECT Username, Role, IsLocked FROM users WHERE Id = ?', [id]);
     if (u.length === 0) return { success: false, error: 'User not found' };
+    if (Number(id) === Number(g.session.userId) && (!isActive || isLocked)) {
+      return { success: false, error: 'You cannot deactivate or lock your own account.' };
+    }
     const isAdmin = u[0].Role === 'Admin' || u[0].Role === 'Branch Manager';
     if (isAdmin && (!isActive || isLocked)) {
       const [cntRows] = await pool.execute(
@@ -4062,16 +4132,17 @@ ipcMain.handle('settings:toggleUser', async (event, { id, isActive, isLocked }) 
 
 ipcMain.handle('settings:changePassword', async (event, { userId, currentPassword, newPassword }) => {
   try {
-    const g = authGuard(event);
+    const g = authGuard(event, null, { allowMustChangePassword: true });
     if (!g.ok) return { success: false, error: g.error };
-    if (g.session.role !== 'Admin' && g.session.role !== 'Branch Manager' && g.session.userId !== userId) {
+    if (g.session.role !== 'Admin' && String(g.session.userId) !== String(userId)) {
       return { success: false, error: 'You can only change your own password.' };
     }
     const policyError = validatePassword(newPassword);
     if (policyError) return { success: false, error: policyError };
     const pool = db.getPool();
-    const locked = await rejectIfLocked(pool);
-    if (locked) return locked;
+    // Account maintenance is not monthly data entry. If a month lock is active
+    // while a user still has a temporary password, blocking this call would
+    // strand them outside the application until the lock ends.
     const [users] = await pool.execute('SELECT * FROM users WHERE Id = ?', [userId]);
     if (users.length === 0) return { success: false, error: 'User not found' };
     const user = users[0];
@@ -4084,6 +4155,11 @@ ipcMain.handle('settings:changePassword', async (event, { userId, currentPasswor
     const salt = bcrypt.genSaltSync(10);
     const hash = bcrypt.hashSync(newPassword, salt);
     await pool.execute('UPDATE users SET PasswordHash = ?, MustChangePassword = 0 WHERE Id = ?', [hash, userId]);
+    // The session is the authority for the rest of this window; clear the
+    // pending-change gate once the password has actually been replaced.
+    if (String(g.session.userId) === String(userId)) {
+      g.session.mustChangePassword = false;
+    }
     return { success: true };
   } catch (error) {
     return { success: false, error: maskSqlError(error) };
@@ -4094,6 +4170,9 @@ ipcMain.handle('settings:deleteUser', async (event, { id }) => {
   try {
     const g = authGuard(event, ['Admin']);
     if (!g.ok) return { success: false, error: g.error };
+    if (Number(id) === Number(g.session.userId)) {
+      return { success: false, error: 'You cannot delete your own account.' };
+    }
     const pool = db.getPool();
     const locked = await rejectIfLocked(pool);
     if (locked) return locked;
@@ -4101,10 +4180,10 @@ ipcMain.handle('settings:deleteUser', async (event, { id }) => {
     if (existing.length === 0) return { success: false, error: 'User not found' };
     if (existing[0].Role === 'Admin' || existing[0].Role === 'Branch Manager') {
       const [cntRows] = await pool.execute(
-        "SELECT COUNT(*) as cnt FROM users WHERE Role IN ('Admin','Branch Manager') AND Id != ?",
+        "SELECT COUNT(*) as cnt FROM users WHERE Role IN ('Admin','Branch Manager') AND IsActive = 1 AND IsLocked = 0 AND Id != ?",
         [id]
       );
-      if (cntRows[0].cnt === 0) return { success: false, error: 'Cannot delete the last administrator account.' };
+      if (cntRows[0].cnt === 0) return { success: false, error: 'Cannot delete the last active administrator account.' };
     }
     await pool.execute('DELETE FROM users WHERE Id = ?', [id]);
     await logDataChange(pool, 'user', id, 'delete', g.session.userId || null);
@@ -4124,11 +4203,21 @@ ipcMain.handle('settings:resetPassword', async (event, { id }) => {
     if (locked) return locked;
     const [existing] = await pool.execute('SELECT Id FROM users WHERE Id = ?', [id]);
     if (existing.length === 0) return { success: false, error: 'User not found' };
+    if (Number(id) === Number(g.session.userId)) {
+      return { success: false, error: 'Use Change Password to update your own password.' };
+    }
     const crypto = require('crypto');
-    const tempPassword = crypto.randomBytes(4).toString('hex');
+    // 48 bits of entropy; the temporary password is displayed to the admin and
+    // must be replaced by the user on next login.
+    const tempPassword = crypto.randomBytes(6).toString('hex');
     const salt = bcrypt.genSaltSync(10);
     const hash = bcrypt.hashSync(tempPassword, salt);
-    await pool.execute('UPDATE users SET PasswordHash = ?, MustChangePassword = 0 WHERE Id = ?', [hash, id]);
+    await pool.execute('UPDATE users SET PasswordHash = ?, MustChangePassword = 1 WHERE Id = ?', [hash, id]);
+    // Force every window currently logged in as this user to re-authenticate
+    // with the temporary password and complete the password change.
+    for (const [senderId, s] of sessions) {
+      if (Number(s.userId) === Number(id)) sessions.delete(senderId);
+    }
     return { success: true, tempPassword };
   } catch (error) {
     return { success: false, error: maskSqlError(error) };
@@ -4291,6 +4380,9 @@ ipcMain.handle('settings:backup', async (event) => {
           ).catch(() => {});
           safeResolve({ success: true, path: filepath });
         } else {
+          // A failed dump can leave a truncated .dump file behind. Remove it so
+          // the user never mistakes it for a usable backup.
+          try { fs.unlinkSync(filepath); } catch (_) {}
           const detail = (errMsg || outMsg || 'pg_dump exited with an error (no details captured)').trim();
           db.getPool().execute(
             "INSERT INTO notifications (member_id, type, title, message, priority) VALUES (NULL, 'db_backup_failed', 'Database Backup Failed', ?, 'critical')",
@@ -4300,6 +4392,7 @@ ipcMain.handle('settings:backup', async (event) => {
         }
       });
       dump.on('error', (err) => {
+        try { fs.unlinkSync(filepath); } catch (_) {}
         safeResolve({ success: false, error: err.message });
       });
     });
@@ -4309,9 +4402,15 @@ ipcMain.handle('settings:backup', async (event) => {
 });
 
 ipcMain.handle('settings:restore', async (event, { filepath }) => {
+  let claimedRestoreSlot = false;
   try {
     const g = authGuard(event, ['Admin']);
     if (!g.ok) return { success: false, error: g.error };
+    if (restoreInProgress) {
+      return { success: false, error: 'A database restore is already in progress.' };
+    }
+    restoreInProgress = true;
+    claimedRestoreSlot = true;
     const { execFile } = require('child_process');
     const fs = require('fs');
     if (typeof filepath !== 'string' || !/\.(dump|sql)$/i.test(filepath)) {
@@ -4342,18 +4441,6 @@ ipcMain.handle('settings:restore', async (event, { filepath }) => {
       isCustom = head.toString('latin1', 0, 5) === 'PGDMP';
     } catch (_) { /* fall back to pg_restore and let it report the real error */ }
 
-    // Stop background DB activity (sync poll) and tear down the live pool BEFORE
-    // restoring. pg_restore --clean / DROP SCHEMA take ACCESS EXCLUSIVE locks;
-    // an open pool lets the sync poll (every 5s) reconnect and queue against
-    // those locks, which makes the restore hang ("keeps loading"). Clearing the
-    // timer and ending the pool removes all contention during the restore.
-    if (syncPollTimer) { try { clearInterval(syncPollTimer); } catch (_) {} syncPollTimer = null; }
-    try {
-      const livePool = db.getPool();
-      if (livePool && typeof livePool.end === 'function') { try { await livePool.end(); } catch (_) {} }
-    } catch (_) {}
-    try { db.resetPool(); } catch (_) {}
-
     const runProc = (bin, args) => new Promise((resolve) => {
       let errMsg = '';
       const proc = execFile(bin, args, { timeout: 600000, env });
@@ -4361,6 +4448,78 @@ ipcMain.handle('settings:restore', async (event, { filepath }) => {
       proc.on('exit', (code) => resolve({ code: code === null ? -1 : code, errMsg }));
       proc.on('error', (err) => resolve({ code: -1, errMsg: err.message }));
     });
+
+    // Safety net: snapshot the live database BEFORE anything is dropped. If the
+    // selected file is corrupt, truncated, or the wrong format, this dump is the
+    // only way back. A failed safety dump aborts the restore with the live
+    // database completely untouched.
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}_${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+    const safetyDir = path.join(app.getPath('documents'), 'GoldenHopeBackups');
+    if (!fs.existsSync(safetyDir)) fs.mkdirSync(safetyDir, { recursive: true });
+    const safetyPath = path.join(safetyDir, `pre-restore_${stamp}.dump`);
+    const pgDumpPath = findPgBinary('pg_dump');
+    if (!pgDumpPath) {
+      return { success: false, error: 'pg_dump not found. A pre-restore safety backup is required, so the restore was aborted.' };
+    }
+    const safety = await runProc(pgDumpPath, ['-U', dbUser, '-h', dbHost, '-p', dbPort, '-Fc', '--no-owner', '--no-privileges', '-d', dbName, '-f', safetyPath]);
+    const isPgDump = (p) => {
+      try {
+        const fd = fs.openSync(p, 'r');
+        const head = Buffer.alloc(5);
+        fs.readSync(fd, head, 0, 5, 0);
+        fs.closeSync(fd);
+        return head.toString('latin1', 0, 5) === 'PGDMP';
+      } catch (_) { return false; }
+    };
+    if (safety.code !== 0 || !isPgDump(safetyPath)) {
+      try { fs.unlinkSync(safetyPath); } catch (_) {}
+      return {
+        success: false,
+        error: 'Pre-restore safety backup failed, so the database was left untouched. ' +
+          friendlyPgVersionError(safety.errMsg || 'pg_dump did not produce a valid backup.')
+      };
+    }
+
+    // Stop background DB activity (sync poll) and tear down the live pool only
+    // AFTER the safety dump exists. pg_restore --clean / DROP SCHEMA take ACCESS
+    // EXCLUSIVE locks; an open pool lets the sync poll (every 5s) reconnect and
+    // queue against those locks, which makes the restore hang ("keeps loading").
+    if (syncPollTimer) { try { clearInterval(syncPollTimer); } catch (_) {} syncPollTimer = null; }
+    try {
+      const livePool = db.getPool();
+      if (livePool && typeof livePool.end === 'function') { try { await livePool.end(); } catch (_) {} }
+    } catch (_) {}
+    try { db.resetPool(); } catch (_) {}
+
+    // Best-effort automatic rollback if the selected dump cannot be restored.
+    const restoreFromSafety = async () => {
+      const psql = findPgBinary('psql');
+      const pgRestore = findPgBinary('pg_restore');
+      if (!psql || !pgRestore) {
+        return { ok: false, error: 'PostgreSQL client tools are missing; restore the safety backup manually: ' + safetyPath };
+      }
+      const reset = await runProc(psql, ['-U', dbUser, '-h', dbHost, '-p', dbPort, '-d', dbName, '-c', 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;']);
+      if (reset.code !== 0) {
+        return { ok: false, error: 'Could not reset the schema before rollback: ' + (reset.errMsg || 'unknown error') + '. Safety backup: ' + safetyPath };
+      }
+      const restored = await runProc(pgRestore, ['-U', dbUser, '-h', dbHost, '-p', dbPort, '-d', dbName, safetyPath]);
+      if (restored.code !== 0) {
+        return { ok: false, error: 'Rollback failed: ' + friendlyPgVersionError(restored.errMsg || 'unknown error') + '. Safety backup: ' + safetyPath };
+      }
+      return { ok: true };
+    };
+
+    // A restore that exits 0 but leaves no core tables is still a failed restore.
+    const verifyRestore = async () => {
+      try {
+        const [rows] = await db.getPool().execute(
+          "SELECT to_regclass('public.members') IS NOT NULL AS members, to_regclass('public.users') IS NOT NULL AS users, to_regclass('public.remittances') IS NOT NULL AS remittances"
+        );
+        return !!(rows[0] && rows[0].members && rows[0].users && rows[0].remittances);
+      } catch (_) { return false; }
+    };
 
     const finalize = async (result) => {
       // A restore replaces the whole public schema with whatever the backup
@@ -4371,6 +4530,10 @@ ipcMain.handle('settings:restore', async (event, { filepath }) => {
       // until the app is restarted.
       let migrationsError = null;
       try {
+        // Throw away any connections opened by the verification step so the
+        // migration runner starts against the restored schema, not a half-dead
+        // pool from before the restore.
+        try { db.resetPool(); } catch (_) {}
         await runMigrations(db.getPool());
       } catch (err) {
         migrationsError = err;
@@ -4386,11 +4549,13 @@ ipcMain.handle('settings:restore', async (event, { filepath }) => {
           ]
         ).catch(() => {});
       } catch (_) {}
-      if (result.success && mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
         setTimeout(() => {
           try { db.resetPool(); } catch (_) { /* pool may already be closed */ }
           try { startSyncPolling(); } catch (_) { /* restart background polling */ }
-          try { mainWindow.webContents.reloadIgnoringCache(); } catch (_) {}
+          if (result.success) {
+            try { mainWindow.webContents.reloadIgnoringCache(); } catch (_) {}
+          }
         }, 1200);
       }
       if (migrationsError) {
@@ -4415,10 +4580,32 @@ ipcMain.handle('settings:restore', async (event, { filepath }) => {
       // plain-SQL path), then restore WITHOUT --clean.
       const cleanupCustom = await runProc(psqlPathForCustom, ['-U', dbUser, '-h', dbHost, '-p', dbPort, '-d', dbName, '-c', 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;']);
       if (cleanupCustom.code !== 0) {
-        return finalize({ success: false, error: 'Failed to reset schema before restore: ' + (cleanupCustom.errMsg || 'unknown error') });
+        // The schema may already be half-dropped; put the safety dump back.
+        const rollback = await restoreFromSafety();
+        return finalize({
+          success: false,
+          error: 'Failed to reset schema before restore: ' + (cleanupCustom.errMsg || 'unknown error') +
+            (rollback.ok ? ' The database was automatically restored to its pre-restore state.' : ' ' + rollback.error)
+        });
       }
       const r = await runProc(pgRestorePath, ['-U', dbUser, '-h', dbHost, '-p', dbPort, '-d', dbName, filepath]);
-      return finalize(r.code === 0 ? { success: true } : { success: false, error: 'Restore failed: ' + friendlyPgVersionError(r.errMsg || 'unknown error') });
+      if (r.code !== 0) {
+        const rollback = await restoreFromSafety();
+        return finalize({
+          success: false,
+          error: 'Restore failed: ' + friendlyPgVersionError(r.errMsg || 'unknown error') +
+            (rollback.ok ? ' The database was automatically restored to its pre-restore state.' : ' ' + rollback.error)
+        });
+      }
+      if (!(await verifyRestore())) {
+        const rollback = await restoreFromSafety();
+        return finalize({
+          success: false,
+          error: 'Restore finished but the core tables are missing.' +
+            (rollback.ok ? ' The database was automatically restored to its pre-restore state.' : ' ' + rollback.error)
+        });
+      }
+      return finalize({ success: true, safetyBackup: safetyPath });
     }
 
     // Plain SQL dump: reset the public schema so the dump applies cleanly
@@ -4427,12 +4614,36 @@ ipcMain.handle('settings:restore', async (event, { filepath }) => {
     if (!psqlPath) return { success: false, error: 'psql not found. Ensure PostgreSQL is installed (standalone or portable).' };
     const cleanup = await runProc(psqlPath, ['-U', dbUser, '-h', dbHost, '-p', dbPort, '-d', dbName, '-c', 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;']);
     if (cleanup.code !== 0) {
-      return finalize({ success: false, error: 'Failed to reset schema before SQL restore: ' + (cleanup.errMsg || 'unknown error') });
+      // The schema may already be half-dropped; put the safety dump back.
+      const rollback = await restoreFromSafety();
+      return finalize({
+        success: false,
+        error: 'Failed to reset schema before SQL restore: ' + (cleanup.errMsg || 'unknown error') +
+          (rollback.ok ? ' The database was automatically restored to its pre-restore state.' : ' ' + rollback.error)
+      });
     }
-    const r = await runProc(psqlPath, ['-U', dbUser, '-h', dbHost, '-p', dbPort, '-d', dbName, '-v', 'ON_ERROR_STOP=0', '-f', filepath]);
-    return finalize(r.code === 0 ? { success: true } : { success: false, error: 'Restore failed: ' + (r.errMsg || 'unknown error') });
+    const r = await runProc(psqlPath, ['-U', dbUser, '-h', dbHost, '-p', dbPort, '-d', dbName, '-v', 'ON_ERROR_STOP=1', '-f', filepath]);
+    if (r.code !== 0) {
+      const rollback = await restoreFromSafety();
+      return finalize({
+        success: false,
+        error: 'Restore failed: ' + friendlyPgVersionError(r.errMsg || 'unknown error') +
+          (rollback.ok ? ' The database was automatically restored to its pre-restore state.' : ' ' + rollback.error)
+      });
+    }
+    if (!(await verifyRestore())) {
+      const rollback = await restoreFromSafety();
+      return finalize({
+        success: false,
+        error: 'Restore finished but the core tables are missing.' +
+          (rollback.ok ? ' The database was automatically restored to its pre-restore state.' : ' ' + rollback.error)
+      });
+    }
+    return finalize({ success: true, safetyBackup: safetyPath });
   } catch (error) {
     return { success: false, error: maskSqlError(error) };
+  } finally {
+    if (claimedRestoreSlot) restoreInProgress = false;
   }
 });
 

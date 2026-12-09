@@ -1680,6 +1680,14 @@ function buildDashboardMemberAddress(member) {
     .join(', ');
 }
 
+// members.msc is the initial registration MSC (300 for every member in the
+// current database), so the dashboard shows the live MSC balance returned by
+// members:filtered-list instead.
+function dashboardMscBalance(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toFixed(2) : '';
+}
+
 function renderMemberRecordsInDashboard() {
   const tbody = document.getElementById('memberRecordsBody');
   if (!tbody) return;
@@ -1736,7 +1744,7 @@ function renderMemberRecordsInDashboard() {
         <td class="ml-mr-address">${escapeHtml(buildDashboardMemberAddress(member)) || '<span class="ml-na">—</span>'}</td>
         <td class="ml-mr-af">${escapeHtml(member.af_no || '') || '<span class="ml-na">—</span>'}</td>
         <td class="ml-mr-contact">${escapeHtml(member.contact_no || '') || '<span class="ml-na">—</span>'}</td>
-        <td class="ml-mr-msc">${escapeHtml(member.msc || '') || '<span class="ml-na">—</span>'}</td>
+        <td class="ml-mr-msc">${escapeHtml(dashboardMscBalance(member.computed_balance)) || '<span class="ml-na">—</span>'}</td>
         <td class="ml-mr-status">${statusBadge(member.member_status || 'Active')}</td>
         <td class="ml-mr-membership">${escapeHtml(formatMembershipProgress(member.membership_status, member.honorary_years_completed, member.renewal_count))}</td>
       </tr>
@@ -1763,7 +1771,7 @@ function exportDashboardMemberRecordsCSV() {
     buildDashboardMemberAddress(member),
     member.af_no || '',
     member.contact_no || '',
-    member.msc || '',
+    dashboardMscBalance(member.computed_balance),
     member.member_status || 'Active',
     formatMembershipProgress(member.membership_status, member.honorary_years_completed, member.renewal_count)
   ].map(csvCell).join(','));
@@ -1773,7 +1781,7 @@ function exportDashboardMemberRecordsCSV() {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `member-records-${new Date().toISOString().slice(0, 10)}.csv`;
+  link.download = `member-records-${fmtLocalDate()}.csv`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
