@@ -2,6 +2,7 @@
 // Applies the definitive schema (src/js/pg-schema.js) then runs idempotent
 // data migrations in PostgreSQL dialect. Replaces the old MySQL bootstrap block.
 const { applySchema } = require('./pg-schema');
+const { applySyncSchema } = require('./pg-sync-schema');
 const BusinessRules = require('./business-rules');
 
 async function seedUsers(pool) {
@@ -387,6 +388,36 @@ async function backfillMemberRenewals(pool) {
   }
 }
 
+// Additive sync schema. Disabled by default so existing installations keep
+// running on the current schema until the owner explicitly opts in. Enable with
+// GOLDENHOPE_SYNC_MIGRATIONS=1 on first launch (or by setting
+// app_settings["sync.schema.enabled"]="true" manually). Once applied, the marker
+// is written and later launches re-run the idempotent DDL automatically.
+async function runSyncMigrations(pool, options = {}) {
+  const force = options.force === true || process.env.GOLDENHOPE_SYNC_MIGRATIONS === '1';
+  let enabled = force;
+  if (!enabled) {
+    try {
+      const [rows] = await pool.execute(
+        'SELECT "SettingValue" FROM app_settings WHERE "SettingKey" = ?',
+        ['sync.schema.enabled']
+      );
+      enabled = rows.length > 0 && String(rows[0].SettingValue) === 'true';
+    } catch (_) {
+      enabled = false;
+    }
+  }
+  if (!enabled) {
+    console.log('Sync schema: not enabled; skipped (set GOLDENHOPE_SYNC_MIGRATIONS=1 to apply)');
+    return { applied: false };
+  }
+  const result = await applySyncSchema(pool);
+  console.log(
+    `Sync schema: applied/verified ${result.columns} column definition(s), ${result.tables} table(s), ${result.indexes} index(es)`
+  );
+  return { applied: true, ...result };
+}
+
 async function runMigrations(pool) {
   await applySchema(pool);
   await ensureMembersColumns(pool);
@@ -402,6 +433,7 @@ async function runMigrations(pool) {
   await seedBranch(pool);
   await refreshLockStatuses(pool);
   await reconcileMemberAddresses(pool);
+  await runSyncMigrations(pool);
 }
 
-module.exports = { runMigrations, backfillMemberRenewals };
+module.exports = { runMigrations, runSyncMigrations, backfillMemberRenewals };

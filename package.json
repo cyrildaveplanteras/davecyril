@@ -11,6 +11,9 @@
   "scripts": {
     "start": "electron .",
     "init-db": "node scripts/init-db.js",
+    "sync:inventory": "node scripts/sync-inventory.js",
+    "sync:migrate": "node scripts/sync-migrate.js",
+    "test:sync-schema": "node scripts/test-sync-schema.js",
     "pack": "electron-builder --dir",
     "dist": "electron-builder",
     "dist:win": "node scripts/build-win.js"
@@ -43,6 +46,7 @@
       "!scripts/convert-mysql-dump-to-pg.js",
       "!FINAL_REPORT.md",
       "!scripts/test-*.js",
+      "!scripts/sync-*.js",
       "!scripts/_compare_restore.js",
       "!goldenhope_backup_*.sql",
       "!GOLDENHOPE_DATABASE_*",
