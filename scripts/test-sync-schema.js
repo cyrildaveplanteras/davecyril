@@ -28,10 +28,10 @@ const { runSyncMigrations } = require('../src/js/pg-migrations');
 console.log('\n[sync schema constants]');
 check('12 synchronized business tables', sync.SYNC_TABLES.length === 12, sync.SYNC_TABLES);
 check('6 sync columns', sync.SYNC_COLUMNS.length === 6, sync.SYNC_COLUMNS.map((c) => c[0]));
-check('7 sync bookkeeping tables', sync.SYNC_TABLE_STATEMENTS.length === 7);
+check('8 sync bookkeeping tables', sync.SYNC_TABLE_STATEMENTS.length === 8);
 check('expected sync tables present', [
   'sync_outbox', 'sync_inbox', 'sync_packages', 'sync_acknowledgments',
-  'sync_conflicts', 'sync_id_crosswalk', 'sync_counters',
+  'sync_conflicts', 'sync_id_crosswalk', 'sync_counters', 'sync_key_registry',
 ].every((table) => sync.SYNC_TABLE_STATEMENTS.some((sql) => sql.includes(`CREATE TABLE IF NOT EXISTS ${table}`))));
 check('column statements are additive ALTER TABLE only',
   sync.SYNC_COLUMN_STATEMENTS.filter((sql) => sql.startsWith('ALTER TABLE')).length === sync.SYNC_TABLES.length * sync.SYNC_COLUMNS.length);
@@ -39,6 +39,9 @@ check('no DROP or DELETE statements in schema DDL',
   !/\b(DROP\s+(TABLE|COLUMN|INDEX|CONSTRAINT)|DELETE\s+FROM|TRUNCATE\s+TABLE)\b/i.test(sync.SYNC_SCHEMA_STATEMENTS.join('\n')));
 check('unique sync_uuid index per business table',
   sync.SYNC_TABLES.every((table) => sync.SYNC_COLUMN_STATEMENTS.some((sql) => sql.includes(`uq_${table}_sync_uuid`))));
+check('key registry constrains purpose, algorithm, and status',
+  ['ck_sync_key_purpose', 'ck_sync_key_algorithm', 'ck_sync_key_status', 'ck_sync_key_purpose_algorithm', 'ck_sync_key_validity']
+    .every((name) => sync.SYNC_TABLE_STATEMENTS.some((sql) => sql.includes(name))));
 
 console.log('\n[migration wiring]');
 const migrations = read('src/js/pg-migrations.js');
@@ -133,6 +136,16 @@ const { applySchema } = require('../src/js/pg-schema');
       "SELECT COUNT(*) AS cnt FROM pg_constraint WHERE conname = 'uq_sync_inbox_event'"
     );
     check('inbox event uniqueness constraint exists', Number(inboxConstraint[0].cnt) === 1);
+
+    const [keyConstraints] = await pool.execute(
+      "SELECT COUNT(*) AS cnt FROM pg_constraint WHERE conname LIKE 'ck_sync_key_%'"
+    );
+    check('key registry constraints exist', Number(keyConstraints[0].cnt) === 5, keyConstraints[0].cnt);
+
+    const [keyIndex] = await pool.execute(
+      "SELECT COUNT(*) AS cnt FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_sync_key_branch'"
+    );
+    check('key registry branch index exists', Number(keyIndex[0].cnt) === 1);
 
     const [outboxIndex] = await pool.execute(
       "SELECT COUNT(*) AS cnt FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_sync_outbox_status'"

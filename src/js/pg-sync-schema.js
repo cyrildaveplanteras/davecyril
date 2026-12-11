@@ -158,6 +158,32 @@ const SYNC_TABLE_STATEMENTS = [
     CONSTRAINT pk_sync_counters PRIMARY KEY (branch_id, counter_name, period),
     CONSTRAINT ck_sync_counters_next CHECK (next_value > 0)
   )`,
+
+  `CREATE TABLE IF NOT EXISTS sync_key_registry (
+    key_id VARCHAR(100) PRIMARY KEY,
+    installation_id UUID NOT NULL,
+    branch_id INTEGER NOT NULL,
+    device_id VARCHAR(100) NOT NULL,
+    purpose VARCHAR(20) NOT NULL,
+    algorithm VARCHAR(20) NOT NULL,
+    public_key TEXT NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+    valid_from TIMESTAMP,
+    valid_until TIMESTAMP,
+    revoked_at TIMESTAMP,
+    revoked_reason TEXT,
+    registered_by INTEGER,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT ck_sync_key_purpose CHECK (purpose IN ('SIGNING','ENCRYPTION')),
+    CONSTRAINT ck_sync_key_algorithm CHECK (algorithm IN ('Ed25519','X25519')),
+    CONSTRAINT ck_sync_key_status CHECK (status IN ('PENDING','ACTIVE','EXPIRED','REVOKED')),
+    CONSTRAINT ck_sync_key_purpose_algorithm CHECK (
+      (purpose = 'SIGNING' AND algorithm = 'Ed25519') OR
+      (purpose = 'ENCRYPTION' AND algorithm = 'X25519')
+    ),
+    CONSTRAINT ck_sync_key_validity CHECK (valid_until IS NULL OR valid_from IS NULL OR valid_until > valid_from)
+  )`,
 ];
 
 const SYNC_INDEX_STATEMENTS = [
@@ -171,6 +197,8 @@ const SYNC_INDEX_STATEMENTS = [
   'CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status ON sync_conflicts (resolution)',
   'CREATE INDEX IF NOT EXISTS idx_sync_conflicts_entity ON sync_conflicts (entity_type, entity_sync_uuid)',
   'CREATE INDEX IF NOT EXISTS idx_sync_crosswalk_uuid ON sync_id_crosswalk (sync_uuid)',
+  'CREATE INDEX IF NOT EXISTS idx_sync_key_installation ON sync_key_registry (installation_id, purpose, status)',
+  'CREATE INDEX IF NOT EXISTS idx_sync_key_branch ON sync_key_registry (branch_id, status)',
 ];
 
 // Per-table sync columns and the unique sync UUID index. Built at module load
@@ -319,6 +347,7 @@ async function getSyncSchemaStatus(pool) {
     'sync_conflicts',
     'sync_id_crosswalk',
     'sync_counters',
+    'sync_key_registry',
   ]) {
     const [rows] = await pool.execute(
       'SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?',
