@@ -1,0 +1,122 @@
+# GoldenHope Sync — Phase 0 Decision Register
+
+Status: **Approved for implementation**
+Approval date: **2026-12-11**
+Approval basis: owner instruction in the OpenCode session to proceed with the named branches and delegate the remaining Phase 0 inputs.
+
+This register records the decisions that the synchronization implementation depends on. It does not authorize member or financial data exchange by itself; the security review gate at the end still applies.
+
+## 1. Branch register
+
+| Branch | Code | Database Id | Role | Notes |
+|---|---|---:|---|---|
+| Main Office | `MO` | 1 | Owner / existing data | Existing 3,320 members and all existing financial records remain here. |
+| Katipunan Branch | `KAT` | 2 | Pilot branch | First branch installation to be provisioned. |
+| Manukan Branch | `MAN` | 3 | Branch | Provisioned after the pilot. |
+| Sindangan Branch | `SIN` | 4 | Branch | Provisioned after the pilot. |
+
+- Codes are uppercase, 1–10 letters/digits, and unique. `KAT` follows the example in the approved architecture document.
+- Codes become permanent once a new-format AF or remittance number is issued. Before that cutover, a code change requires an owner-approved decision-register update.
+- No existing member, remittance, detail, renewal, commission, or deduction was reassigned to a new branch. The new branches start empty until real branch data is entered or transferred under an approved policy.
+- Branch addresses and contact numbers are intentionally blank until supplied; they are display data only.
+
+## 2. Owner installation and pilot
+
+| Item | Decision |
+|---|---|
+| Owner installation | Current owner machine at Main Office (`MO`, Id 1) |
+| Owner role | Existing `Admin` role; no new role |
+| Owner device id | `OWNER-MO-01` |
+| Owner installation id | `406bdfc9-dbaa-4c97-a396-12cbd4eb3381` |
+| Owner Admin user | User Id 1 (`admin`) |
+| Pilot branch | Katipunan (`KAT`, Id 2) |
+| Pilot device id | `BRANCH-KAT-01` when the pilot machine is provisioned |
+| Business sync | Disabled: `sync.enabled = false` |
+
+User accounts remain local to each installation. Branch users are not synchronized. Branch Manager and Encoder permissions are unchanged.
+
+## 3. Numbering
+
+- New AF format: `GH-{BRANCH}-{00001}`.
+- New remittance format: `REM-{BRANCH}-{YYYYMM}-{0001}`.
+- Sequences are branch-local and allocated transactionally through `sync_counters` in the same transaction as the business insert.
+- Historical AF and remittance numbers are immutable and are never parsed for renumbering. Legacy numeric AF values and `REM-YYYYMM-NNNN` values remain exactly as recorded.
+- The cutover to new-format numbers happens only when the write path is wired; no new numbers were issued during Phase 0.
+
+## 4. Installation keys and registry
+
+- Each installation generates one Ed25519 signing key and one X25519 encryption key.
+- Private keys are protected with Electron `safeStorage`. A passphrase fallback (scrypt + AES-256-GCM) is available when the OS credential store is unavailable.
+- Private keys never leave the installation and are never emailed, logged, or placed in a package.
+- Public halves are exchanged as a `goldenhope-public-identity` bundle and registered by the owner in `sync_key_registry`.
+- The owner registry is authoritative for sender trust, revocation, validity, branch, and installation identity.
+- A key id is bound to its public key, branch, device, and purpose. Re-registration cannot rebind it; revocation is not silently reversed.
+- Rotation and revocation require an owner-approved procedure. Old public keys remain for historical package verification.
+
+### Owner public keys
+
+| Purpose | Algorithm | Key id |
+|---|---|---|
+| Signing | Ed25519 | `ed25519-82b2acb9e3eb58cd7a3b8b02e571589a` |
+| Encryption | X25519 | `x25519-7d67f4c8cb0792dbf9b29f5d99f17f3f` |
+
+Owner public identity bundle: `C:\Users\Hp\OneDrive\Documents\GoldenHopeSync\owner-public-identity.json`
+
+The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenhope-app\sync\installation.identity` under `safeStorage` protection.
+
+## 5. Package and conflict policy
+
+- One encrypted `.ghsync` container for manual transfer. Package format v1, schema v1.0.0.
+- gzip compression, AES-256-GCM payload encryption, X25519 + HKDF-SHA256 key wrapping, Ed25519 signature over the canonical header and ciphertext digest.
+- Packages are validated before any business row is changed. Import is validate-first, stage-then-commit.
+- Event dependencies are ordered deterministically; cycles and self-references are rejected.
+- Routine branch data is owned by its source branch. Cross-branch edits require owner review.
+- Member UUIDs, originating branch ids, AF numbers, and remittance numbers are immutable.
+- Posted remittances, renewals, savings, commissions, and deductions are append-only. Corrections require referenced reversal/adjustment events, never overwrite or addition.
+- Concurrent edits to the same field create a conflict record with both values and source metadata. No global last-write-wins.
+- Owner-only fields and policy changes are distributed as signed events; branches treat them as read-only.
+
+## 6. Retention and audit
+
+- Package and acknowledgment retention target: **5 years**.
+- Soft-delete tombstones are retained; financial history is never physically deleted by synchronization.
+- Conflict decisions, key approvals, and revocations are append-only audit records.
+- Existing application audit and change logs are left unchanged.
+
+## 7. Phase 0 migration record
+
+A verified pre-sync backup was taken before any production write:
+
+- Backup: `C:\Users\Hp\Documents\GoldenHopeBackups\goldenhope_pre_sync_20261211130502.dump`
+- Format: PostgreSQL custom dump (`PGDMP`), 1,503,558 bytes.
+- Rehearsal database: `goldenhope_phase1_rehearsal_20261211`, restored with matching row counts.
+
+Production changes applied:
+
+- Added branches `KAT` (Id 2), `MAN` (Id 3), `SIN` (Id 4); ignored `MO` because it already existed.
+- Applied the additive sync schema: 72 column definitions, 8 bookkeeping tables, 24 indexes.
+- Backfilled stable UUIDs and crosswalk rows for all existing business tables.
+- Left `sync.enabled = false`.
+
+Legacy-number integrity check before and after the migration:
+
+| Check | Before | After |
+|---|---|---|
+| Members | 3,320 | 3,320 |
+| Remittance details | 4,787 | 4,787 |
+| Damayan deductions | 7,618 | 7,618 |
+| AF number SHA-256 | `d5d953c02b4bbbe1f91237828c4719bd4b028aa65b624099980a4f11ac843ccc` | same |
+| Remittance number SHA-256 | `ae818fecbb77439b942de1a4147cb1330da6555cc8935e239a8fd869b4b9c9e6` | same |
+
+Backfill validation: every synchronized table reports 100% UUIDs, zero duplicates, zero missing crosswalk rows, and zero integrity anomalies. The first and last legacy AF values remain `0538` and `4217`; the first and last legacy remittance values remain `REM-202607-0001` and `REM-202612-0003`.
+
+## 8. Open items before real data exchange
+
+1. Provision the Katipunan pilot installation and send its public identity bundle to the owner.
+2. Create branch-local Admin/Encoder accounts; do not reuse the owner account.
+3. Supply branch addresses/contact numbers if they should appear on printed forms.
+4. Complete a qualified review of the cryptographic library, safeStorage behavior, key provisioning, recovery, rotation, and revocation.
+5. Define and sign the pilot acceptance criteria, including a real two-installation package exchange with test data.
+6. Keep `sync.enabled = false` until the pilot passes.
+
+The owner key registered in this phase is suitable for controlled pilot testing. It is not a substitute for the security review required before exchanging real member or financial data.
