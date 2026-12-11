@@ -18,6 +18,7 @@
     "test:sync-backfill": "node scripts/test-sync-backfill.js",
     "test:sync-envelope": "node scripts/test-sync-envelope.js",
     "test:sync-events": "node scripts/test-sync-events.js",
+    "test:sync-import": "node scripts/test-sync-import.js",
     "test:sync-key-registry": "node scripts/test-sync-key-registry.js",
     "test:sync-numbering": "node scripts/test-sync-numbering.js",
     "test:sync-package": "node scripts/test-sync-package.js",
