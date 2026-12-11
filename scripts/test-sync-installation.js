@@ -340,9 +340,15 @@ try {
   fs.rmSync(tempDir, { recursive: true, force: true });
 }
 
-console.log('\n[unwired safety]');
-check('main.js does not require the installation module yet', !read('main.js').includes('sync-installation'));
-check('preload.js does not reference the installation module', !read('preload.js').includes('sync-installation'));
+console.log('\n[module boundaries]');
+check('main.js does not require the identity module directly',
+  !read('main.js').includes("require('./src/js/sync-installation')"));
+check('main.js wires the startup bootstrap module',
+  read('main.js').includes("require('./src/js/sync-installation-bootstrap')"));
+check('preload.js exposes no identity or bootstrap API',
+  !read('preload.js').includes('sync-installation') &&
+  !read('preload.js').includes('syncBootstrap') &&
+  !read('preload.js').includes('installation.identity'));
 check('the installation module has no database dependency', !read('src/js/sync-installation.js').includes("require('./database')"));
 check('the installation module has no Electron dependency', !read('src/js/sync-installation.js').includes("require('electron')"));
 

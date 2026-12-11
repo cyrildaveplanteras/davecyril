@@ -6,7 +6,7 @@ require('dotenv').config();
 const { loadDbConfig, hasUsableDbConfig, saveDbConfig, deleteUserConfig } = require('./src/js/db-config');
 loadDbConfig(__dirname);
 
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, safeStorage } = require('electron');
 const path = require('path');
 const db = require('./src/js/database');
 const bcrypt = require('bcryptjs');
@@ -14,6 +14,7 @@ const { autoUpdater } = require('electron-updater');
 const { ensurePostgresRunning, cleanupPostgres } = require('./src/js/auto-postgres');
 const BusinessRules = require('./src/js/business-rules');
 const { runMigrations } = require('./src/js/pg-migrations');
+const { bootstrapSyncInstallation } = require('./src/js/sync-installation-bootstrap');
 
 // Earliest possible breadcrumb: proves which build actually started (and that
 // Electron reached our code at all). Written before app.whenReady(), so even a
@@ -553,6 +554,30 @@ async function continueStartup() {
   }
 
   await releaseLock();
+
+  // Sync installation identity. This only loads an existing protected identity,
+  // or creates one when the profile was explicitly provisioned; it never
+  // enables business sync and never blocks startup.
+  try {
+    const syncBootstrap = await bootstrapSyncInstallation({
+      pool: db.getPool(),
+      userDataPath: app.getPath('userData'),
+      safeStorage,
+      passphrase: process.env.GOLDENHOPE_SYNC_PASSPHRASE || undefined,
+    });
+    if (syncBootstrap.ok) {
+      const identity = syncBootstrap.identity;
+      mainLog(
+        `[BOOT] sync installation ${syncBootstrap.status} (${identity.role}/${identity.branchCode}/${identity.deviceId}); `
+        + `business sync ${syncBootstrap.businessSyncEnabled ? 'enabled' : 'disabled'}`
+      );
+    } else {
+      mainLog(`[BOOT] sync installation inactive (${syncBootstrap.status}): ${syncBootstrap.reason}`);
+    }
+  } catch (syncBootstrapErr) {
+    mainLog('[BOOT] sync installation bootstrap failed: '
+      + (syncBootstrapErr && syncBootstrapErr.message ? syncBootstrapErr.message : String(syncBootstrapErr)));
+  }
 
   mainLog('[BOOT] creating window');
   createWindow();

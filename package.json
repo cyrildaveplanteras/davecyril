@@ -22,6 +22,7 @@
     "test:sync-events": "node scripts/test-sync-events.js",
     "test:sync-import": "node scripts/test-sync-import.js",
     "test:sync-installation": "node scripts/test-sync-installation.js",
+    "test:sync-installation-bootstrap": "node scripts/test-sync-installation-bootstrap.js",
     "test:sync-key-registry": "node scripts/test-sync-key-registry.js",
     "test:sync-key-registry-db": "node scripts/test-sync-key-registry-db.js",
     "test:sync-numbering": "node scripts/test-sync-numbering.js",

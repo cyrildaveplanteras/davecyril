@@ -64,6 +64,15 @@ Owner public identity bundle: `C:\Users\Hp\OneDrive\Documents\GoldenHopeSync\own
 
 The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenhope-app\sync\installation.identity` under `safeStorage` protection.
 
+### Startup identity bootstrap
+
+- On every start the main process loads and validates the protected identity file. It never replaces an existing file, even when the file is corrupt or cannot be decrypted.
+- A missing identity is created only when all profile values are present and `app_settings["sync.installation.provision"]` is exactly `true`. The flag is cleared after the file is written, so deleting the identity can never silently mint keys the owner registry does not know about.
+- Profile settings: `sync.installation.role`, `sync.installation.branch_id`, `sync.installation.branch_code`, `sync.installation.device_id`.
+- The database `installation.id` must match the identity file. A mismatch is logged and blocks sync; it never regenerates keys.
+- If the OS credential store is unavailable, the bootstrap accepts `GOLDENHOPE_SYNC_PASSPHRASE` for the scrypt/AES-256-GCM fallback. The passphrase is not stored by the application.
+- Bootstrap failures are logged to `main-startup.log` and never block the normal application window. Business sync (`sync.enabled`) remains untouched and false.
+
 ## 5. Package and conflict policy
 
 - One encrypted `.ghsync` container for manual transfer. Package format v1, schema v1.0.0.
