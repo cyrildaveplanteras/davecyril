@@ -16,6 +16,7 @@
     "sync:migrate": "node scripts/sync-migrate.js",
     "sync:validate": "node scripts/sync-validate-uuids.js",
     "test:sync-backfill": "node scripts/test-sync-backfill.js",
+    "test:sync-events": "node scripts/test-sync-events.js",
     "test:sync-numbering": "node scripts/test-sync-numbering.js",
     "test:sync-schema": "node scripts/test-sync-schema.js",
     "pack": "electron-builder --dir",
