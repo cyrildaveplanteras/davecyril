@@ -93,6 +93,7 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 - The recipient is resolved from its public identity bundle. Its active X25519 encryption key is checked against its key id; the private half never leaves the recipient installation. The sender signs with its Ed25519 key.
 - The manifest and envelope share one package id. The manifest key id is the sender signing key; the envelope signature is authoritative, and the manifest `signature` field stays null for now.
 - The envelope buffer is returned to the caller. `markPackageSent()` records the file name and SHA-256 digest and moves the package to `SENT` only after the caller has written the file. A different file cannot be labelled with an existing package id.
+- An optional `writeEnvelope` callback runs after the envelope is built but before the package row and outbox update are committed. If the file write fails, the transaction rolls back and the outbox rows stay `PENDING`, so no envelope is lost. A later commit failure can leave an orphan file, which is safe to delete.
 - Export never changes `sync.enabled` and is not wired into `main.js`.
 - Rehearsal: `scripts/test-sync-outbound.js --db` builds a KAT branch package in one disposable database and imports it into a separate OWNER database, then returns the acknowledgment to the branch. It covers outbox packaging, unwrap, sender trust, recipient match, staging, apply, acknowledgment, return packaging, acknowledgment import, outbox closure, and idempotent replay.
 
@@ -129,7 +130,7 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 ### Manual exchange CLI
 
 - `scripts/sync-exchange.js` (`npm run sync:exchange -- <command>`) is the gated operator tool for the pilot. It runs under Electron so it can load the installation identity from `safeStorage`, with the passphrase fallback.
-- `status` is read-only. `export` packages pending outbox rows and writes the `.ghsync` file before marking it `SENT`. `ack` rebuilds the stored acknowledgment and packages its return. `import` only parses and plans unless `--apply` is supplied, then stages and applies the package.
+- `status` is read-only. `export` packages pending outbox rows and writes the `.ghsync` file inside the packaging transaction, then marks it `SENT`; a failed write leaves the events pending. `ack` rebuilds the stored acknowledgment and packages its return the same way. `import` only parses and plans unless `--apply` is supplied, then stages and applies the package.
 - The CLI refuses to run while `sync.enabled` is true. It never acknowledges a business package automatically; the operator runs `ack` after reviewing the applied result. Envelope files are written with owner-only permissions.
 
 ### Transactional outbox writes

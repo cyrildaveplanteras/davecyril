@@ -199,19 +199,23 @@ async function commandExport(pool, options) {
     throw new Error('--limit must be a positive integer.');
   }
 
+  const directory = resolveDirectory(options.out);
+  let fileName = null;
+  let filePath = null;
   const built = await outbound.createOutboundPackage(pool, {
     identity,
     recipient,
     limit,
+    writeEnvelope: async ({ packageId, envelope }) => {
+      fileName = `${description.branchCode}-${timestampSlug()}-${packageId.slice(0, 8)}.ghsync`;
+      filePath = writeEnvelope(directory, fileName, envelope);
+    },
   });
   if (!built.ok) {
     console.log(JSON.stringify(built, null, 2));
     return;
   }
 
-  const directory = resolveDirectory(options.out);
-  const fileName = `${description.branchCode}-${timestampSlug()}-${built.packageId.slice(0, 8)}.ghsync`;
-  const filePath = writeEnvelope(directory, fileName, built.envelope);
   const sent = await outbound.markPackageSent(pool, {
     packageId: built.packageId,
     fileName,
@@ -243,14 +247,18 @@ async function commandAck(pool, options) {
     receivingInstallationId: identity.installationId,
     receivingBranchId: identity.branchId,
   });
+  const directory = resolveDirectory(options.out);
+  let fileName = null;
+  let filePath = null;
   const built = await outbound.createAcknowledgmentPackage(pool, {
     identity,
     recipient: outbound.recipientFromPublicIdentity(recipientInput),
     acknowledgment: ack.acknowledgment,
+    writeEnvelope: async ({ packageId: acknowledgmentPackageId, envelope }) => {
+      fileName = `${description.branchCode}-ack-${timestampSlug()}-${acknowledgmentPackageId.slice(0, 8)}.ghsync`;
+      filePath = writeEnvelope(directory, fileName, envelope);
+    },
   });
-  const directory = resolveDirectory(options.out);
-  const fileName = `${description.branchCode}-ack-${timestampSlug()}-${built.packageId.slice(0, 8)}.ghsync`;
-  const filePath = writeEnvelope(directory, fileName, built.envelope);
   const sent = await outbound.markPackageSent(pool, {
     packageId: built.packageId,
     fileName,

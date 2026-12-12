@@ -245,12 +245,42 @@ async function prepareDatabase(name, installationId, branchId) {
     const recipient = outbound.recipientFromPublicIdentity(
       installation.exportPublicIdentity(identityB)
     );
+    let failedWriteAttempts = 0;
+    await rejects('a failed envelope write leaves the outbox pending',
+      () => outbound.createOutboundPackage(poolA, {
+        identity: identityA,
+        recipient,
+        limit: 10,
+        writeEnvelope: () => {
+          failedWriteAttempts++;
+          throw new Error('simulated disk failure');
+        },
+      }));
+    check('the failed write was attempted once', failedWriteAttempts === 1);
+    const [afterFailedWrite] = await poolA.execute(
+      'SELECT status FROM sync_outbox WHERE entity_sync_uuid = ?',
+      [memberUuid]
+    );
+    check('the outbox row stays PENDING after a failed write',
+      afterFailedWrite[0].status === 'PENDING');
+    const [packagesAfterFailure] = await poolA.execute(
+      'SELECT COUNT(*) AS cnt FROM sync_packages'
+    );
+    check('no package row remains after a failed write',
+      Number(packagesAfterFailure[0].cnt) === 0);
+
+    let writtenEnvelope = null;
     const built = await outbound.createOutboundPackage(poolA, {
       identity: identityA,
       recipient,
       limit: 10,
       now: '2026-12-12T01:00:00.000Z',
+      writeEnvelope: ({ envelope }) => {
+        writtenEnvelope = Buffer.from(envelope);
+      },
     });
+    check('the envelope is written inside the transaction',
+      writtenEnvelope != null && writtenEnvelope.equals(built.envelope));
     check('a package is created', built.ok === true && /^[0-9a-f-]{36}$/i.test(built.packageId));
     check('the package carries the single pending event', built.eventCount === 1);
     check('the envelope is a ghsync container',
@@ -408,11 +438,17 @@ async function prepareDatabase(name, installationId, branchId) {
     const ackRecipient = outbound.recipientFromPublicIdentity(
       installation.exportPublicIdentity(identityA)
     );
+    let writtenAckEnvelope = null;
     const ackBuilt = await outbound.createAcknowledgmentPackage(poolB, {
       identity: identityB,
       recipient: ackRecipient,
       acknowledgment: ack.acknowledgment,
+      writeEnvelope: ({ envelope }) => {
+        writtenAckEnvelope = Buffer.from(envelope);
+      },
     });
+    check('the acknowledgment envelope is written before commit',
+      writtenAckEnvelope != null && writtenAckEnvelope.equals(ackBuilt.envelope));
     check('the acknowledgment is packaged for return',
       ackBuilt.packageType === 'ACKNOWLEDGMENT' && /^[0-9a-f-]{36}$/i.test(ackBuilt.packageId));
     check('the acknowledgment envelope is a ghsync container',

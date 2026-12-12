@@ -33,9 +33,10 @@ const OPTION_KEYS = [
   'packageType',
   'limit',
   'now',
+  'writeEnvelope',
 ];
 const SENT_OPTION_KEYS = ['packageId', 'fileName', 'fileSha256', 'envelope', 'now'];
-const ACK_OPTION_KEYS = ['identity', 'recipient', 'acknowledgment', 'now'];
+const ACK_OPTION_KEYS = ['identity', 'recipient', 'acknowledgment', 'now', 'writeEnvelope'];
 const RECIPIENT_KEYS = [
   'installationId',
   'branchId',
@@ -245,7 +246,9 @@ async function loadPendingRows(conn, limit) {
 }
 
 // Build one outbound package from PENDING outbox rows. The caller writes the
-// returned envelope to disk and then calls markPackageSent().
+// returned envelope to disk and then calls markPackageSent(). Supplying
+// options.writeEnvelope moves that write inside the transaction, so a failed
+// write leaves the outbox rows PENDING instead of losing the envelope.
 async function createOutboundPackage(pool, options = {}) {
   assertPlainObject(options, 'options');
   assertAllowedKeys(options, OPTION_KEYS, 'options');
@@ -254,6 +257,9 @@ async function createOutboundPackage(pool, options = {}) {
   }
   if (options.identity == null) throw new Error('identity is required.');
   if (options.recipient == null) throw new Error('recipient is required.');
+  if (options.writeEnvelope != null && typeof options.writeEnvelope !== 'function') {
+    throw new Error('options.writeEnvelope must be a function.');
+  }
 
   const description = installation.describeInstallation(options.identity);
   const recipient = normalizeRecipient(options.recipient);
@@ -332,6 +338,18 @@ async function createOutboundPackage(pool, options = {}) {
     });
 
     const fileSha256 = crypto.createHash('sha256').update(wrapped.envelope).digest('hex');
+    // Optional file write before the package row is inserted. If the write
+    // fails, the transaction rolls back and the outbox rows stay PENDING.
+    if (options.writeEnvelope != null) {
+      await options.writeEnvelope({
+        packageId: built.manifest.packageId,
+        packageType,
+        envelope: wrapped.envelope,
+        manifest: built.manifest,
+        fileSha256,
+        eventCount: events.length,
+      });
+    }
     await conn.execute(
       `INSERT INTO sync_packages
          (package_id, direction, from_installation_id, from_branch_id,
@@ -398,6 +416,9 @@ async function createAcknowledgmentPackage(pool, options = {}) {
   if (options.identity == null) throw new Error('identity is required.');
   if (options.recipient == null) throw new Error('recipient is required.');
   if (options.acknowledgment == null) throw new Error('acknowledgment is required.');
+  if (options.writeEnvelope != null && typeof options.writeEnvelope !== 'function') {
+    throw new Error('options.writeEnvelope must be a function.');
+  }
 
   const description = installation.describeInstallation(options.identity);
   validateAcknowledgment(options.acknowledgment);
@@ -537,6 +558,16 @@ async function createAcknowledgmentPackage(pool, options = {}) {
     });
 
     const fileSha256 = crypto.createHash('sha256').update(wrapped.envelope).digest('hex');
+    if (options.writeEnvelope != null) {
+      await options.writeEnvelope({
+        packageId: built.manifest.packageId,
+        packageType: 'ACKNOWLEDGMENT',
+        envelope: wrapped.envelope,
+        manifest: built.manifest,
+        fileSha256,
+        eventCount: 0,
+      });
+    }
     await conn.execute(
       `INSERT INTO sync_packages
          (package_id, direction, from_installation_id, from_branch_id,
