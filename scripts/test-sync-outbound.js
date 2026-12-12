@@ -42,6 +42,12 @@ check('the outbound module never enables sync',
   !/sync\.enabled[^\n]*true/i.test(read('src/js/sync-outbound.js')));
 check('the outbound module is not wired into main.js',
   !read('main.js').includes('sync-outbound'));
+check('the acknowledgment importer does not require Electron',
+  !read('src/js/sync-ack-import.js').includes("require('electron')"));
+check('the acknowledgment importer is not wired into main.js',
+  !read('main.js').includes('sync-ack-import'));
+check('the exchange CLI is not wired into main.js',
+  !read('main.js').includes('sync-exchange'));
 check('Philippine wall time converts to UTC',
   outbound.philippineWallTimeToIsoUtc('2026-12-11 21:00:00') === '2026-12-11T13:00:00.000Z');
 check('an ISO timestamp is preserved', (() => {
@@ -97,6 +103,7 @@ const { planImport } = require('../src/js/sync-import');
 const staging = require('../src/js/sync-staging');
 const { applyPackage } = require('../src/js/sync-applier');
 const acknowledgment = require('../src/js/sync-acknowledgment');
+const ackImport = require('../src/js/sync-ack-import');
 
 const MO_UUID = crypto.randomUUID();
 const KAT_UUID = crypto.randomUUID();
@@ -140,7 +147,7 @@ async function setSetting(pool, key, value) {
   );
 }
 
-async function prepareDatabase(name, installationId, branchId) {
+async function openDatabase(name) {
   process.env.DB_NAME = name;
   db.resetPool();
   await db.ensureDatabase();
@@ -148,6 +155,11 @@ async function prepareDatabase(name, installationId, branchId) {
   await applySchema(pool);
   await pool.execute("ALTER TABLE members ADD COLUMN IF NOT EXISTS house_no VARCHAR(50) DEFAULT ''");
   await applySyncSchema(pool);
+  return pool;
+}
+
+async function prepareDatabase(name, installationId, branchId) {
+  const pool = await openDatabase(name);
   await resetDisposableData(pool);
 
   const originInstallation = crypto.randomUUID();
@@ -391,6 +403,172 @@ async function prepareDatabase(name, installationId, branchId) {
     check('the inbound package becomes ACKED',
       ackedPackage[0].status === 'ACKED' &&
       ackedPackage[0].ack_event_id === ack.acknowledgment.acknowledgmentId);
+
+    console.log('\n[acknowledgment return]');
+    const ackRecipient = outbound.recipientFromPublicIdentity(
+      installation.exportPublicIdentity(identityA)
+    );
+    const ackBuilt = await outbound.createAcknowledgmentPackage(poolB, {
+      identity: identityB,
+      recipient: ackRecipient,
+      acknowledgment: ack.acknowledgment,
+    });
+    check('the acknowledgment is packaged for return',
+      ackBuilt.packageType === 'ACKNOWLEDGMENT' && /^[0-9a-f-]{36}$/i.test(ackBuilt.packageId));
+    check('the acknowledgment envelope is a ghsync container',
+      ackBuilt.envelope.subarray(0, 6).toString('utf8') === 'GHSYNC');
+    check('the return package targets the branch installation',
+      ackBuilt.manifest.intendedRecipient.installationId === identityA.installationId &&
+      ackBuilt.manifest.intendedRecipient.branchId === 2);
+    check('the return manifest names the original package',
+      ackBuilt.manifest.originalPackageId === packageId &&
+      ackBuilt.manifest.acknowledgment.acknowledgmentId === ack.acknowledgment.acknowledgmentId);
+    const [ackPackageRow] = await poolB.execute(
+      `SELECT direction, status, record_count, ack_event_id, to_installation_id, to_branch_id
+         FROM sync_packages WHERE package_id = ?`,
+      [ackBuilt.packageId]
+    );
+    check('the return package is recorded as an outbound acknowledgment',
+      ackPackageRow[0].direction === 'OUTBOUND' &&
+      ackPackageRow[0].status === 'CREATED' &&
+      Number(ackPackageRow[0].record_count) === 0 &&
+      ackPackageRow[0].ack_event_id === ack.acknowledgment.acknowledgmentId &&
+      String(ackPackageRow[0].to_installation_id).toLowerCase() === identityA.installationId &&
+      Number(ackPackageRow[0].to_branch_id) === 2);
+    await rejects('the same acknowledgment cannot be packaged twice',
+      () => outbound.createAcknowledgmentPackage(poolB, {
+        identity: identityB,
+        recipient: ackRecipient,
+        acknowledgment: ack.acknowledgment,
+      }));
+    const ackSent = await outbound.markPackageSent(poolB, {
+      packageId: ackBuilt.packageId,
+      fileName: 'owner-ack-20261212-0001.ghsync',
+      envelope: ackBuilt.envelope,
+    });
+    check('the acknowledgment package is marked SENT',
+      ackSent.status === 'SENT' && ackSent.packageId === ackBuilt.packageId);
+
+    const ackEnvelope = Buffer.from(ackBuilt.envelope);
+    const ackPackageId = ackBuilt.packageId;
+    const acknowledgmentId = ack.acknowledgment.acknowledgmentId;
+
+    console.log('\n[branch acknowledgment import]');
+    db.resetPool();
+    poolB = null;
+    poolA = await openDatabase(testA);
+    const ownerRegistration = await dbRegistry.registerPublicKeys(poolA, {
+      entries: installation.publicRegistryEntries(identityB),
+    });
+    check('the branch registers the owner public keys',
+      ownerRegistration.inserted.length === 2);
+    const ownerRegistry = await dbRegistry.loadRegistry(poolA, { status: 'ACTIVE' });
+
+    const ackUnwrapped = envelope.unwrapInnerPackage(ackEnvelope, {
+      recipientPrivateKey: identityA.keys.encryption.privateKey,
+    });
+    check('the branch can unwrap the acknowledgment',
+      ackUnwrapped.manifest.packageType === 'ACKNOWLEDGMENT' &&
+      ackUnwrapped.acknowledgment.acknowledgmentId === acknowledgmentId);
+    check('the acknowledgment package carries no business events',
+      ackUnwrapped.events.length === 0);
+    await rejects('the owner key cannot unwrap its own return package',
+      () => envelope.unwrapInnerPackage(ackEnvelope, {
+        recipientPrivateKey: identityB.keys.encryption.privateKey,
+      }));
+
+    const ackPlan = planImport({
+      header: ackUnwrapped.header,
+      manifest: ackUnwrapped.manifest,
+      events: ackUnwrapped.events,
+      registry: ownerRegistry,
+      receiver: {
+        role: 'BRANCH',
+        installationId: identityA.installationId,
+        branchId: 2,
+      },
+    });
+    check('the import planner accepts the acknowledgment', ackPlan.ok === true, ackPlan);
+    check('the planner resolves the trusted owner sender',
+      ackPlan.sender.installationId === identityB.installationId &&
+      ackPlan.sender.branchId === 1 &&
+      ackPlan.sender.deviceId === 'OWNER-MO-01');
+
+    const ackStaged = await staging.stageInboundPackage(poolA, {
+      manifest: ackUnwrapped.manifest,
+      plan: ackPlan,
+      receiver: { installationId: identityA.installationId, branchId: 2 },
+      file: {
+        fileName: 'owner-ack-20261212-0001.ghsync',
+        fileSha256: ackBuilt.fileSha256,
+      },
+    });
+    check('the acknowledgment package is staged',
+      ackStaged.ok === true && ackStaged.received === 0);
+
+    const importedAck = await ackImport.importAcknowledgment(poolA, {
+      manifest: ackUnwrapped.manifest,
+      acknowledgment: ackUnwrapped.acknowledgment,
+      receiver: { installationId: identityA.installationId, branchId: 2 },
+    });
+    check('the acknowledgment closes the original package',
+      importedAck.ok === true &&
+      importedAck.packageId === packageId &&
+      importedAck.alreadyImported === false &&
+      importedAck.status === 'APPLIED' &&
+      importedAck.counts.applied === 1, importedAck);
+    const [originalRow] = await poolA.execute(
+      'SELECT status, ack_event_id FROM sync_packages WHERE package_id = ?',
+      [packageId]
+    );
+    check('the branch outbound package becomes ACKED',
+      originalRow[0].status === 'ACKED' &&
+      originalRow[0].ack_event_id === acknowledgmentId);
+    const [outboxAcked] = await poolA.execute(
+      'SELECT status FROM sync_outbox WHERE entity_sync_uuid = ?',
+      [memberUuid]
+    );
+    check('the branch outbox row becomes ACKED', outboxAcked[0].status === 'ACKED');
+    const [ackSummary] = await poolA.execute(
+      `SELECT package_id, installation_id, status, applied_count
+         FROM sync_acknowledgments WHERE ack_id = ?`,
+      [acknowledgmentId]
+    );
+    check('the branch stores the acknowledgment summary',
+      ackSummary.length === 1 &&
+      String(ackSummary[0].package_id).toLowerCase() === packageId &&
+      String(ackSummary[0].installation_id).toLowerCase() === identityB.installationId &&
+      ackSummary[0].status === 'APPLIED' &&
+      Number(ackSummary[0].applied_count) === 1);
+    const [ackInboundRow] = await poolA.execute(
+      'SELECT status FROM sync_packages WHERE package_id = ?',
+      [ackPackageId]
+    );
+    check('the inbound acknowledgment package becomes IMPORTED',
+      ackInboundRow[0].status === 'IMPORTED');
+
+    const repeatedAck = await ackImport.importAcknowledgment(poolA, {
+      manifest: ackUnwrapped.manifest,
+      acknowledgment: ackUnwrapped.acknowledgment,
+      receiver: { installationId: identityA.installationId, branchId: 2 },
+    });
+    check('re-importing the same acknowledgment is idempotent',
+      repeatedAck.alreadyImported === true && repeatedAck.acknowledgmentId === acknowledgmentId);
+    await rejects('a swapped acknowledgment document is rejected',
+      () => ackImport.importAcknowledgment(poolA, {
+        manifest: ackUnwrapped.manifest,
+        acknowledgment: {
+          ...ackUnwrapped.acknowledgment,
+          acknowledgmentId: crypto.randomUUID(),
+        },
+        receiver: { installationId: identityA.installationId, branchId: 2 },
+      }));
+    await rejects('an acknowledgment addressed to another branch is rejected',
+      () => ackImport.importAcknowledgment(poolA, {
+        manifest: ackUnwrapped.manifest,
+        acknowledgment: ackUnwrapped.acknowledgment,
+        receiver: { installationId: identityA.installationId, branchId: 1 },
+      }));
   } finally {
     try {
       if (poolA) await resetDisposableData(poolA);

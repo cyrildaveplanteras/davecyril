@@ -14,6 +14,7 @@
     "sync:backfill": "node scripts/sync-backfill-uuids.js",
     "sync:branches": "node scripts/sync-configure-branches.js",
     "sync:bootstrap-owner": "electron scripts/sync-bootstrap-owner.js",
+    "sync:exchange": "electron scripts/sync-exchange.js",
     "sync:inventory": "node scripts/sync-inventory.js",
     "sync:migrate": "node scripts/sync-migrate.js",
     "sync:validate": "node scripts/sync-validate-uuids.js",

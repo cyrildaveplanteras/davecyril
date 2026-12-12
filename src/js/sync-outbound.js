@@ -18,7 +18,7 @@
 //     failed write cannot lose unsent events.
 
 const crypto = require('crypto');
-const { buildPackage } = require('./sync-package');
+const { buildPackage, validateAcknowledgment } = require('./sync-package');
 const { wrapPackage } = require('./sync-envelope');
 const { jwkFromStoredKey } = require('./sync-key-registry');
 const { PACKAGE_TYPES, BUSINESS_PACKAGE_TYPES } = require('./sync-import');
@@ -35,6 +35,7 @@ const OPTION_KEYS = [
   'now',
 ];
 const SENT_OPTION_KEYS = ['packageId', 'fileName', 'fileSha256', 'envelope', 'now'];
+const ACK_OPTION_KEYS = ['identity', 'recipient', 'acknowledgment', 'now'];
 const RECIPIENT_KEYS = [
   'installationId',
   'branchId',
@@ -385,6 +386,198 @@ async function createOutboundPackage(pool, options = {}) {
   }
 }
 
+// Package a stored acknowledgment for return to the sender of the original
+// inbound package. The acknowledgment was produced by acknowledgePackage() and
+// is carried inside a signed .ghsync envelope; it carries no business events.
+async function createAcknowledgmentPackage(pool, options = {}) {
+  assertPlainObject(options, 'options');
+  assertAllowedKeys(options, ACK_OPTION_KEYS, 'options');
+  if (!pool || typeof pool.getConnection !== 'function') {
+    throw new Error('pool is required.');
+  }
+  if (options.identity == null) throw new Error('identity is required.');
+  if (options.recipient == null) throw new Error('recipient is required.');
+  if (options.acknowledgment == null) throw new Error('acknowledgment is required.');
+
+  const description = installation.describeInstallation(options.identity);
+  validateAcknowledgment(options.acknowledgment);
+  const acknowledgment = JSON.parse(JSON.stringify(options.acknowledgment));
+  const acknowledgmentId = assertUuid(
+    acknowledgment.acknowledgmentId,
+    'acknowledgment.acknowledgmentId'
+  );
+  const originalPackageId = assertUuid(
+    acknowledgment.originalPackageId,
+    'acknowledgment.originalPackageId'
+  );
+  if (
+    String(acknowledgment.receivingInstallationId).toLowerCase()
+    !== description.installationId
+  ) {
+    throw new Error('The acknowledgment was not produced by this installation.');
+  }
+  if (Number(acknowledgment.receivingBranchId) !== description.branchId) {
+    throw new Error('The acknowledgment was not produced by this branch.');
+  }
+
+  const recipient = normalizeRecipient(options.recipient);
+  const expectedRecipientRole = description.role === 'OWNER' ? 'BRANCH' : 'OWNER';
+  if (recipient.role != null && recipient.role !== expectedRecipientRole) {
+    throw new Error(
+      `An acknowledgment from a ${description.role} installation must target a ${expectedRecipientRole} installation.`
+    );
+  }
+  if (recipient.installationId === description.installationId) {
+    throw new Error('An installation cannot send an acknowledgment to itself.');
+  }
+  const createdAtUtc = normalizeIsoUtc(
+    options.now == null ? new Date() : options.now,
+    'options.now'
+  );
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [originalRows] = await conn.execute(
+      `SELECT package_id, direction, from_installation_id, from_branch_id,
+              to_installation_id, to_branch_id, status, ack_event_id
+         FROM sync_packages
+        WHERE package_id = ?
+        FOR UPDATE`,
+      [originalPackageId]
+    );
+    if (originalRows.length === 0) {
+      throw new Error(`Package ${originalPackageId} is not recorded locally.`);
+    }
+    const original = originalRows[0];
+    if (original.direction !== 'INBOUND') {
+      throw new Error(`Package ${originalPackageId} is not an inbound package.`);
+    }
+    if (
+      original.to_installation_id != null
+      && String(original.to_installation_id).toLowerCase() !== description.installationId
+    ) {
+      throw new Error('The original package was addressed to another installation.');
+    }
+    if (
+      original.to_branch_id != null
+      && Number(original.to_branch_id) !== description.branchId
+    ) {
+      throw new Error('The original package was addressed to another branch.');
+    }
+    const senderInstallationId = original.from_installation_id == null
+      ? null
+      : String(original.from_installation_id).toLowerCase();
+    const senderBranchId = original.from_branch_id == null
+      ? null
+      : Number(original.from_branch_id);
+    if (senderInstallationId == null || senderBranchId == null) {
+      throw new Error('The original package does not record its sender.');
+    }
+    if (
+      senderInstallationId !== recipient.installationId
+      || senderBranchId !== recipient.branchId
+    ) {
+      throw new Error('The recipient does not match the sender of the original package.');
+    }
+    if (original.status !== 'ACKED') {
+      throw new Error(
+        `The original package has status ${original.status}; acknowledge it before sending the acknowledgment.`
+      );
+    }
+    if (
+      original.ack_event_id == null
+      || String(original.ack_event_id).toLowerCase() !== acknowledgmentId
+    ) {
+      throw new Error('The acknowledgment id does not match the stored acknowledgment.');
+    }
+
+    const [duplicates] = await conn.execute(
+      `SELECT package_id, status
+         FROM sync_packages
+        WHERE direction = 'OUTBOUND' AND ack_event_id = ?`,
+      [acknowledgmentId]
+    );
+    if (duplicates.length > 0) {
+      throw new Error(
+        `The acknowledgment was already packaged as ${duplicates[0].package_id} (${duplicates[0].status}).`
+      );
+    }
+
+    const built = buildPackage({
+      events: [],
+      packageType: 'ACKNOWLEDGMENT',
+      originalPackageId,
+      acknowledgment,
+      sourceBranchId: description.branchId,
+      sourceDeviceId: description.deviceId,
+      sourceInstallationId: description.installationId,
+      intendedRecipient: {
+        installationId: recipient.installationId,
+        branchId: recipient.branchId,
+      },
+      createdAtUtc,
+      schemaVersion: SCHEMA_VERSION,
+      keyId: description.signingKeyId,
+    });
+
+    const wrapped = wrapPackage({
+      innerPayload: built.payload,
+      packageId: built.manifest.packageId,
+      createdAtUtc,
+      sender: {
+        keyId: description.signingKeyId,
+        publicKey: options.identity.keys.signing.publicKey,
+        privateKey: options.identity.keys.signing.privateKey,
+      },
+      recipient: {
+        keyId: recipient.encryptionKeyId,
+        publicKey: recipient.publicKey,
+      },
+    });
+
+    const fileSha256 = crypto.createHash('sha256').update(wrapped.envelope).digest('hex');
+    await conn.execute(
+      `INSERT INTO sync_packages
+         (package_id, direction, from_installation_id, from_branch_id,
+          to_installation_id, to_branch_id, file_sha256, signature,
+          record_count, first_event_at, last_event_at, status, ack_event_id)
+       VALUES (?, 'OUTBOUND', ?, ?, ?, ?, ?, ?, 0, NULL, NULL, 'CREATED', ?)`,
+      [
+        built.manifest.packageId,
+        description.installationId,
+        description.branchId,
+        recipient.installationId,
+        recipient.branchId,
+        fileSha256,
+        wrapped.header.signature,
+        acknowledgmentId,
+      ]
+    );
+
+    await conn.commit();
+    return {
+      ok: true,
+      packageId: built.manifest.packageId,
+      packageType: 'ACKNOWLEDGMENT',
+      envelope: wrapped.envelope,
+      manifest: built.manifest,
+      acknowledgment,
+      acknowledgmentId,
+      originalPackageId,
+      fileSha256,
+      senderKeyId: wrapped.senderKeyId,
+      recipientKeyId: wrapped.recipientKeyId,
+      createdAtUtc,
+    };
+  } catch (error) {
+    try { await conn.rollback(); } catch (_) { /* ignore */ }
+    throw error;
+  } finally {
+    conn.release();
+  }
+}
+
 // Mark a CREATED outbound package as SENT after its envelope is safely written.
 // When the envelope is supplied, its digest must match the stored one, so a
 // different file can never be labelled with an existing package id.
@@ -477,5 +670,6 @@ module.exports = {
   recipientFromPublicIdentity,
   normalizeRecipient,
   createOutboundPackage,
+  createAcknowledgmentPackage,
   markPackageSent,
 };

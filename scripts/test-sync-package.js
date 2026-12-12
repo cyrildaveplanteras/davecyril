@@ -100,6 +100,52 @@ circular.self = circular;
 rejects('circular payload is rejected', () => pkg.buildPackage(makeOptions({ events: [makeEvent({ payload: circular })] })));
 rejects('ack package without originalPackageId is rejected', () => pkg.buildPackage(makeOptions({ packageType: 'ACKNOWLEDGMENT', events: [] })));
 
+console.log('\n[acknowledgment packages]');
+const ackDocument = pkg.buildAcknowledgment({
+  acknowledgmentId: crypto.randomUUID(),
+  originalPackageId: crypto.randomUUID(),
+  receivingBranchId: 2,
+  receivingInstallationId: INSTALLATION_B,
+  receivedAtUtc: '2026-12-11T00:00:00.000Z',
+  results: [{
+    eventId: crypto.randomUUID(),
+    status: 'IMPORTED',
+    reasonCode: 'OK',
+    message: null,
+  }],
+});
+function makeAckOptions(overrides = {}) {
+  return makeOptions({
+    packageType: 'ACKNOWLEDGMENT',
+    originalPackageId: ackDocument.originalPackageId,
+    acknowledgment: ackDocument,
+    events: [],
+    ...overrides,
+  });
+}
+const ackBuilt = pkg.buildPackage(makeAckOptions());
+const ackParsed = pkg.parsePackage(ackBuilt.payload);
+check('acknowledgment package round-trips',
+  ackParsed.manifest.packageType === 'ACKNOWLEDGMENT'
+  && ackParsed.acknowledgment.acknowledgmentId === ackDocument.acknowledgmentId);
+check('acknowledgment package has the empty digest',
+  ackBuilt.payloadDigest === pkg.sha256Hex(''));
+rejects('ack package without a document is rejected', () => pkg.buildPackage(makeOptions({
+  packageType: 'ACKNOWLEDGMENT',
+  originalPackageId: ackDocument.originalPackageId,
+  events: [],
+})));
+rejects('ack package with business events is rejected', () => pkg.buildPackage(makeAckOptions({
+  events: [makeEvent()],
+})));
+rejects('business package with an acknowledgment is rejected', () => pkg.buildPackage(makeOptions({
+  events: [makeEvent()],
+  acknowledgment: ackDocument,
+})));
+rejects('ack package with a mismatched original package is rejected', () => pkg.buildPackage(makeAckOptions({
+  originalPackageId: crypto.randomUUID(),
+})));
+
 console.log('\n[round-trip and tamper detection]');
 const parsed = pkg.parsePackage(built.payload);
 check('round-trip event count', parsed.events.length === 1, parsed.events.length);

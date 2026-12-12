@@ -207,13 +207,22 @@ function planImport(options = {}) {
   }
 
   const receiver = normalizeReceiver(options.receiver);
-  if (receiver.role && EXPECTED_TYPE_BY_ROLE[receiver.role] !== manifest.packageType) {
+  const isAcknowledgment = manifest.packageType === 'ACKNOWLEDGMENT';
+  if (
+    receiver.role
+    && !isAcknowledgment
+    && EXPECTED_TYPE_BY_ROLE[receiver.role] !== manifest.packageType
+  ) {
     return rejected('UNSUPPORTED_PACKAGE_TYPE', {
       packageType: manifest.packageType,
       expectedType: EXPECTED_TYPE_BY_ROLE[receiver.role],
     });
   }
-  if (!receiver.role && !BUSINESS_PACKAGE_TYPES.includes(manifest.packageType)) {
+  if (
+    !receiver.role
+    && !BUSINESS_PACKAGE_TYPES.includes(manifest.packageType)
+    && !isAcknowledgment
+  ) {
     return rejected('UNSUPPORTED_PACKAGE_TYPE', { packageType: manifest.packageType });
   }
   if (header.packageId.toLowerCase() !== manifest.packageId.toLowerCase()) {
@@ -221,6 +230,26 @@ function planImport(options = {}) {
       headerPackageId: header.packageId,
       manifestPackageId: manifest.packageId,
     });
+  }
+
+  if (isAcknowledgment) {
+    if (!isPlainObject(manifest.acknowledgment)) {
+      return rejected('ACKNOWLEDGMENT_MISSING');
+    }
+    if (
+      String(manifest.originalPackageId == null ? '' : manifest.originalPackageId).toLowerCase()
+      !== String(manifest.acknowledgment.originalPackageId == null
+        ? ''
+        : manifest.acknowledgment.originalPackageId).toLowerCase()
+    ) {
+      return rejected('ACKNOWLEDGMENT_MISMATCH', { field: 'originalPackageId' });
+    }
+    if (manifest.eventCount !== 0 || events.length !== 0) {
+      return rejected('EVENT_COUNT_MISMATCH', {
+        manifestEventCount: manifest.eventCount,
+        receivedEventCount: events.length,
+      });
+    }
   }
 
   const trust = evaluateSenderTrust(header, options.registry, { now: options.now });

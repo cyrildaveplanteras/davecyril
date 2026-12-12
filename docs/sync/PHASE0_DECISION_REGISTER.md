@@ -94,7 +94,7 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 - The manifest and envelope share one package id. The manifest key id is the sender signing key; the envelope signature is authoritative, and the manifest `signature` field stays null for now.
 - The envelope buffer is returned to the caller. `markPackageSent()` records the file name and SHA-256 digest and moves the package to `SENT` only after the caller has written the file. A different file cannot be labelled with an existing package id.
 - Export never changes `sync.enabled` and is not wired into `main.js`.
-- Rehearsal: `scripts/test-sync-outbound.js --db` builds a KAT branch package in one disposable database and imports it into a separate OWNER database. It covers outbox packaging, unwrap, sender trust, recipient match, staging, apply, and acknowledgment.
+- Rehearsal: `scripts/test-sync-outbound.js --db` builds a KAT branch package in one disposable database and imports it into a separate OWNER database, then returns the acknowledgment to the branch. It covers outbox packaging, unwrap, sender trust, recipient match, staging, apply, acknowledgment, return packaging, acknowledgment import, outbox closure, and idempotent replay.
 
 ### Inbound staging and transactional application
 
@@ -116,6 +116,21 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 - A package cannot be acknowledged while any event is still `RECEIVED`. Acknowledging stores one summary row in `sync_acknowledgments`, sets the package to `ACKED`, and records the acknowledgment id in `sync_packages.ack_event_id`.
 - Rebuilding the acknowledgment for an already acknowledged package returns the same acknowledgment id, timestamp, and result list; it never creates a second acknowledgment row.
 - The acknowledgment module does not sign or encrypt. The returned document is placed inside a signed `.ghsync` container by the caller.
+
+### Acknowledgment return package
+
+- An `ACKNOWLEDGMENT` package carries the v1 acknowledgment document in an optional manifest field named `acknowledgment`. It carries zero business events; `originalPackageId` and `acknowledgment.originalPackageId` must match. Business packages cannot carry an acknowledgment document.
+- `createAcknowledgmentPackage()` requires the original package to be locally recorded as inbound, already `ACKED`, and acknowledged by the same acknowledgment id. It resolves the recipient from the original package's sender and refuses to package the same acknowledgment twice.
+- The return package is recorded as an outbound `CREATED` row with `record_count = 0` and the acknowledgment id in `ack_event_id`. `markPackageSent()` moves it to `SENT` after the file is written, exactly like a business package.
+- `importAcknowledgment()` requires the return package to be staged first. It verifies that the acknowledgment was produced by the installation and branch the original package was sent to, marks the original outbound package `ACKED`, and moves its packaged/sent outbox rows to `ACKED` in the same transaction.
+- The acknowledgment summary is stored in `sync_acknowledgments` under the same acknowledgment id on both installations. Re-importing the same acknowledgment is idempotent; a different acknowledgment for an already acknowledged package is rejected.
+- The acknowledgment return path does not enable `sync.enabled` and is not wired into `main.js`.
+
+### Manual exchange CLI
+
+- `scripts/sync-exchange.js` (`npm run sync:exchange -- <command>`) is the gated operator tool for the pilot. It runs under Electron so it can load the installation identity from `safeStorage`, with the passphrase fallback.
+- `status` is read-only. `export` packages pending outbox rows and writes the `.ghsync` file before marking it `SENT`. `ack` rebuilds the stored acknowledgment and packages its return. `import` only parses and plans unless `--apply` is supplied, then stages and applies the package.
+- The CLI refuses to run while `sync.enabled` is true. It never acknowledges a business package automatically; the operator runs `ack` after reviewing the applied result. Envelope files are written with owner-only permissions.
 
 ### Transactional outbox writes
 

@@ -70,6 +70,26 @@ function makeEvent(overrides = {}) {
   };
 }
 
+function makeAcknowledgment(overrides = {}) {
+  return {
+    acknowledgmentId: crypto.randomUUID(),
+    originalPackageId: crypto.randomUUID(),
+    receivingBranchId: 1,
+    receivingInstallationId: senderInstallationId,
+    receivedAtUtc: NOW,
+    schemaVersion: '1.0.0',
+    results: [
+      {
+        eventId: crypto.randomUUID(),
+        status: 'IMPORTED',
+        reasonCode: 'OK',
+        message: null,
+      },
+    ],
+    ...overrides,
+  };
+}
+
 function makeInner(events, overrides = {}) {
   return pkg.buildPackage({
     packageType: 'BRANCH_TO_OWNER',
@@ -159,13 +179,35 @@ check('an unverifiable branch is rejected', planFor(makeInner([makeEvent()], {
 check('a branch receiver cannot accept a branch-to-owner package', planFor(baseline, {
   receiver: { role: 'BRANCH', branchId: 2 },
 }).reason === 'UNSUPPORTED_PACKAGE_TYPE');
+const ackDocument = makeAcknowledgment();
 const ackInner = makeInner([], {
   packageType: 'ACKNOWLEDGMENT',
-  originalPackageId: crypto.randomUUID(),
+  originalPackageId: ackDocument.originalPackageId,
+  acknowledgment: ackDocument,
 });
-check('an acknowledgment package is deferred to its own handler', planFor(ackInner, {
-  receiver: { role: 'OWNER', installationId: recipientInstallationId, branchId: 2 },
-}).reason === 'UNSUPPORTED_PACKAGE_TYPE');
+const ackPlan = planFor(ackInner);
+check('an acknowledgment package passes planning', ackPlan.ok === true, ackPlan);
+check('an acknowledgment package plans no business events', ackPlan.orderedEvents.length === 0);
+const ackWrapped = wrapInner(ackInner);
+check('a mismatched acknowledgment package is rejected', importer.planImport({
+  header: ackWrapped.header,
+  manifest: { ...ackInner.manifest, originalPackageId: crypto.randomUUID() },
+  events: ackInner.events,
+  registry: [senderEntry()],
+  receiver: {
+    role: 'OWNER',
+    installationId: recipientInstallationId,
+    branchId: 2,
+  },
+  now: NOW,
+}).reason === 'ACKNOWLEDGMENT_MISMATCH');
+rejects('an acknowledgment package requires a document', () => makeInner([], {
+  packageType: 'ACKNOWLEDGMENT',
+  originalPackageId: crypto.randomUUID(),
+}));
+rejects('business packages cannot carry an acknowledgment document', () => makeInner([makeEvent()], {
+  acknowledgment: ackDocument,
+}));
 
 console.log('\n[package metadata]');
 const wrappedBaseline = wrapInner(baseline);

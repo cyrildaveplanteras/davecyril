@@ -198,6 +198,7 @@ const MANIFEST_KEYS = [
   'keyId',
   'signature',
   'originalPackageId',
+  'acknowledgment',
 ];
 
 function validateIntendedRecipient(value) {
@@ -250,8 +251,25 @@ function validateManifest(manifest) {
   if (manifest.originalPackageId != null) {
     assertUuid(manifest.originalPackageId, 'manifest.originalPackageId');
   }
-  if (manifest.packageType === 'ACKNOWLEDGMENT' && manifest.originalPackageId == null) {
-    throw new Error('An acknowledgment package requires originalPackageId.');
+  if (manifest.packageType === 'ACKNOWLEDGMENT') {
+    if (manifest.originalPackageId == null) {
+      throw new Error('An acknowledgment package requires originalPackageId.');
+    }
+    if (manifest.acknowledgment == null) {
+      throw new Error('An acknowledgment package requires an acknowledgment document.');
+    }
+    if (manifest.eventCount !== 0) {
+      throw new Error('An acknowledgment package cannot carry business events.');
+    }
+    validateAcknowledgment(manifest.acknowledgment);
+    if (
+      String(manifest.acknowledgment.originalPackageId).toLowerCase()
+      !== String(manifest.originalPackageId).toLowerCase()
+    ) {
+      throw new Error('manifest.acknowledgment.originalPackageId must match originalPackageId.');
+    }
+  } else if (manifest.acknowledgment != null) {
+    throw new Error('Only an acknowledgment package may carry an acknowledgment document.');
   }
   return manifest;
 }
@@ -350,6 +368,7 @@ function buildPackage(options = {}) {
     keyId: options.keyId == null ? null : options.keyId,
     signature: options.signature == null ? null : options.signature,
     originalPackageId: options.originalPackageId == null ? null : options.originalPackageId,
+    acknowledgment: options.acknowledgment == null ? null : options.acknowledgment,
   };
   validateManifest(manifest);
 
@@ -363,6 +382,7 @@ function buildPackage(options = {}) {
   return {
     manifest,
     events,
+    acknowledgment: manifest.acknowledgment,
     payload,
     payloadDigest,
     manifestLine,
@@ -421,6 +441,7 @@ function parsePackage(payload, options = {}) {
   return {
     manifest,
     events,
+    acknowledgment: manifest.acknowledgment,
     payloadDigest,
     oversizedForTarget: buffer.length > TARGET_PACKAGE_BYTES,
   };
