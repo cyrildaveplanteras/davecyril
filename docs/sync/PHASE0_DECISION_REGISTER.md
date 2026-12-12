@@ -72,6 +72,7 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 - The database `installation.id` must match the identity file. A mismatch is logged and blocks sync; it never regenerates keys.
 - If the OS credential store is unavailable, the bootstrap accepts `GOLDENHOPE_SYNC_PASSPHRASE` for the scrypt/AES-256-GCM fallback. The passphrase is not stored by the application.
 - Bootstrap failures are logged to `main-startup.log` and never block the normal application window. Business sync (`sync.enabled`) remains untouched and false.
+- `sync-provision-branch.js` (`npm run sync:provision-branch`) writes the branch profile. It is a dry run unless `--apply` is supplied, requires the sync schema, the approved branch row, and the owner public identity bundle, and refuses to run on the owner database or to overwrite a different existing profile. It writes no key material and no business data.
 
 ## 5. Package and conflict policy
 

@@ -52,17 +52,13 @@ never copy the owner database's `installation.id`.
     WHERE "SettingKey" IN ('installation.id','sync.enabled');
    ```
 
-3. Set the branch profile once, with business sync still disabled:
+3. Provision the branch profile with the guarded script. It is a dry run unless
+   `--apply` is supplied, refuses to run on the owner database, and refuses to
+   overwrite a different existing profile:
 
-   ```sql
-   INSERT INTO app_settings ("SettingKey","SettingValue") VALUES
-     ('sync.installation.role','BRANCH'),
-     ('sync.installation.branch_id','2'),
-     ('sync.installation.branch_code','KAT'),
-     ('sync.installation.device_id','BRANCH-KAT-01'),
-     ('sync.installation.provision','true'),
-     ('sync.enabled','false')
-   ON CONFLICT ("SettingKey") DO UPDATE SET "SettingValue" = EXCLUDED."SettingValue";
+   ```powershell
+   npm run sync:provision-branch -- --branch KAT --device BRANCH-KAT-01 --owner-identity C:\path\to\owner-public-identity.json
+   npm run sync:provision-branch -- --branch KAT --device BRANCH-KAT-01 --owner-identity C:\path\to\owner-public-identity.json --apply
    ```
 
 4. Start GoldenHope once. Startup creates the identity, protects it with
