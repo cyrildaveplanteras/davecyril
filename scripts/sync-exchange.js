@@ -50,6 +50,14 @@ function usage() {
       Build and write the return acknowledgment package for an inbound
       package that has already been applied and acknowledged.
 
+  identity [--out <dir>]
+      Write this installation's public identity bundle (public keys only).
+      Share it out of band so the other installation can trust this one.
+
+  register --identity <file>
+      Trust the public keys in another installation's public identity
+      bundle. Safe to run more than once; conflicting keys are rejected.
+
   import <file.ghsync> [--apply]
       Unwrap and plan an inbound package. Without --apply nothing is
       written. With --apply the package is staged and then applied
@@ -276,8 +284,62 @@ async function commandAck(pool, options) {
   }, null, 2));
 }
 
-async function commandImport(pool, options) {
-  const filePath = options.positional[0];
+async function commandIdentity(pool, options) {
+  const { identity, description } = await loadInputs(pool);
+  const bundle = installation.exportPublicIdentity(identity);
+  const directory = options.out == null
+    ? path.join(app.getPath('documents'), 'GoldenHopeSync')
+    : path.resolve(options.out);
+  fs.mkdirSync(directory, { recursive: true });
+  const fileName = `${description.branchCode}-public-identity.json`;
+  const filePath = path.join(directory, fileName);
+  fs.writeFileSync(filePath, `${JSON.stringify(bundle, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  console.log(JSON.stringify({
+    installation: description,
+    file: filePath,
+    keys: bundle.keys.map((key) => ({
+      keyId: key.keyId,
+      purpose: key.purpose,
+      algorithm: key.algorithm,
+    })),
+  }, null, 2));
+}
+
+async function commandRegister(pool, options) {
+  const identityPath = path.resolve(requireOption(options, 'identity'));
+  const input = JSON.parse(fs.readFileSync(identityPath, 'utf8'));
+  const { identity, description } = await loadInputs(pool);
+  const imported = installation.importPublicIdentity(input);
+  if (imported.installation.installationId === description.installationId) {
+    const supplied = imported.entries.map((entry) => entry.keyId).sort().join(',');
+    const local = [identity.keys.signing.keyId, identity.keys.encryption.keyId].sort().join(',');
+    if (supplied !== local) {
+      throw new Error(
+        'The bundle uses this installation id but contains different keys. Refusing to register it.'
+      );
+    }
+  }
+
+  const [admins] = await pool.execute(
+    'SELECT "Id" FROM users WHERE "Role" = ? AND "IsActive" = ? ORDER BY "Id" ASC LIMIT 1',
+    ['Admin', 1]
+  );
+  const result = await dbRegistry.registerPublicKeys(pool, {
+    entries: imported.entries,
+    registeredBy: admins.length > 0 ? Number(admins[0].Id) : undefined,
+  });
+  console.log(JSON.stringify({
+    peer: imported.installation,
+    ownInstallationId: description.installationId,
+    inserted: result.inserted,
+    existing: result.existing,
+  }, null, 2));
+}
+
+async function commandImport(pool, options) {  const filePath = options.positional[0];
   if (!filePath) throw new Error('An envelope file path is required.');
   const resolved = path.resolve(filePath);
   const buffer = fs.readFileSync(resolved);
@@ -371,7 +433,7 @@ async function main() {
     usage();
     return;
   }
-  if (!['status', 'export', 'ack', 'import'].includes(command)) {
+  if (!['status', 'export', 'ack', 'identity', 'register', 'import'].includes(command)) {
     usage();
     throw new Error(`Unknown command: ${command}`);
   }
@@ -380,6 +442,8 @@ async function main() {
     if (command === 'status') return await commandStatus(pool);
     if (command === 'export') return await commandExport(pool, options);
     if (command === 'ack') return await commandAck(pool, options);
+    if (command === 'identity') return await commandIdentity(pool, options);
+    if (command === 'register') return await commandRegister(pool, options);
     return await commandImport(pool, options);
   } finally {
     try { await pool.end(); } catch (_) { /* ignore */ }
@@ -397,11 +461,9 @@ app.whenReady().then(async () => {
       console.error(error.stack);
     }
   } finally {
-    process.exitCode = code;
-    app.quit();
+    app.exit(code);
   }
 }).catch((error) => {
   console.error(`ERROR: ${error.message}`);
-  process.exitCode = 1;
-  app.quit();
+  app.exit(1);
 });

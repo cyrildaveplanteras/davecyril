@@ -130,7 +130,7 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 ### Manual exchange CLI
 
 - `scripts/sync-exchange.js` (`npm run sync:exchange -- <command>`) is the gated operator tool for the pilot. It runs under Electron so it can load the installation identity from `safeStorage`, with the passphrase fallback.
-- `status` is read-only. `export` packages pending outbox rows and writes the `.ghsync` file inside the packaging transaction, then marks it `SENT`; a failed write leaves the events pending. `ack` rebuilds the stored acknowledgment and packages its return the same way. `import` only parses and plans unless `--apply` is supplied, then stages and applies the package.
+- `status` is read-only. `export` packages pending outbox rows and writes the `.ghsync` file inside the packaging transaction, then marks it `SENT`; a failed write leaves the events pending. `ack` rebuilds the stored acknowledgment and packages its return the same way. `identity` writes the local public identity bundle (public keys only) for out-of-band sharing. `register` trusts a peer's public bundle idempotently and rejects conflicting keys. `import` only parses and plans unless `--apply` is supplied, then stages and applies the package.
 - The CLI refuses to run while `sync.enabled` is true. It never acknowledges a business package automatically; the operator runs `ack` after reviewing the applied result. Envelope files are written with owner-only permissions.
 
 ### Transactional outbox writes
