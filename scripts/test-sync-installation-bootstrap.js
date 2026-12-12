@@ -236,6 +236,13 @@ function cleanup(ctx) {
       check('the second startup does not report creation', reloaded.created === false);
       check('the second startup preserves the key ids', reloaded.identity.signingKeyId === firstId);
 
+      delete ctx.state.settings['sync.installation.branch_id'];
+      const restoredProfile = await bootstrap.bootstrapSyncInstallation({
+        pool: ctx.pool, userDataPath: ctx.root, safeStorage: ctx.safeStorage,
+      });
+      check('a missing profile row is restored from the identity',
+        restoredProfile.ok === true && ctx.state.settings['sync.installation.branch_id'] === '2');
+
       fs.unlinkSync(ctx.filePath);
       const afterDelete = await bootstrap.bootstrapSyncInstallation({
         pool: ctx.pool, userDataPath: ctx.root, safeStorage: ctx.safeStorage,

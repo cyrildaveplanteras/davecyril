@@ -106,6 +106,19 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 - Rebuilding the acknowledgment for an already acknowledged package returns the same acknowledgment id, timestamp, and result list; it never creates a second acknowledgment row.
 - The acknowledgment module does not sign or encrypt. The returned document is placed inside a signed `.ghsync` container by the caller.
 
+### Transactional outbox writes
+
+- `sync-write.js` records a synchronized row change in `sync_outbox` inside the same transaction as the business write. A business write that rolls back also removes its event.
+- The writer runs only when `sync.schema.enabled = "true"`. On an installation without the sync schema it returns `skipped: true` and changes nothing, so existing installations keep working unchanged.
+- INSERT assigns `sync_uuid`, `origin_branch_id`, and `origin_installation_id` when missing. Existing UUIDs and origins are never replaced.
+- UPDATE increments `record_version` and emits the previous version as `baseVersion`. The payload is a full contract snapshot, not only the changed columns.
+- DELETE emits an empty payload. Deletes of financial rows are not wired; they still require an explicit reversal design.
+- Payloads are projected through `sync-entity-contract`. Local integer primary keys, local user-account ids, and local user columns never leave the installation. Foreign keys are resolved to the referenced row's `sync_uuid`.
+- Application-generated timestamps use Philippine wall time. Source `CreatedAt` values are carried on INSERT only.
+- The write path is wired for member create/update and coordinator, branch, and personnel create/update. Remittance aggregates, renewals, deductions, death cases, and all deletes remain on the existing business paths until their aggregate and append-only rules are implemented.
+- The startup bootstrap restores any missing non-secret `sync.installation.*` profile row from the loaded identity file. It never overwrites an existing setting and never writes private key material.
+- Outbox writes never change `sync.enabled`; package export remains disabled.
+
 ## 6. Retention and audit
 
 - Package and acknowledgment retention target: **5 years**.

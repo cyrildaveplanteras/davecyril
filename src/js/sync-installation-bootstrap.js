@@ -14,13 +14,16 @@
 //   - business sync stays untouched. This bootstrap only makes the local
 //     identity available for later phases; sync.enabled remains false.
 //
-// Profile settings (written by the provisioning command, not here):
+// Profile settings (normally written by the provisioning command):
 //
 //   sync.installation.role        OWNER | BRANCH
 //   sync.installation.branch_id   branches."Id"
 //   sync.installation.branch_code branches."Code"
 //   sync.installation.device_id   stable device id
 //   sync.installation.provision   "true" for exactly one startup
+//
+// On the load path, any missing non-secret profile row is restored from the
+// identity file so the outbox writer always knows the local branch.
 //
 // The module takes the pool, userData path, safeStorage adapter, and passphrase
 // as arguments so it can be tested without Electron and without a real DB.
@@ -70,6 +73,29 @@ async function writeSetting(pool, key, value) {
   );
 }
 
+// The profile is needed by the outbox writer, not just by first-time
+// provisioning. If an older installation still has the identity file but lost
+// the non-secret profile rows, restore only the missing keys from the loaded
+// identity. Never overwrite a value that exists.
+async function backfillProfileSettings(pool, identity) {
+  const current = await readSettings(pool, PROFILE_SETTING_KEYS);
+  const entries = [
+    [SETTING_KEYS.role, identity.role],
+    [SETTING_KEYS.branchId, identity.branchId],
+    [SETTING_KEYS.branchCode, identity.branchCode],
+    [SETTING_KEYS.deviceId, identity.deviceId],
+  ];
+  for (const [key, value] of entries) {
+    if (value == null || String(value).trim() === '') continue;
+    if (current[key] != null && String(current[key]).trim() !== '') continue;
+    await pool.execute(
+      'INSERT INTO app_settings ("SettingKey","SettingValue") VALUES (?,?) '
+        + 'ON CONFLICT ("SettingKey") DO NOTHING',
+      [key, String(value)]
+    );
+  }
+}
+
 function readProfile(settings) {
   const text = (value) => (value == null ? '' : String(value).trim());
   return {
@@ -77,8 +103,7 @@ function readProfile(settings) {
     branchId: text(settings[SETTING_KEYS.branchId]),
     branchCode: text(settings[SETTING_KEYS.branchCode]).toUpperCase(),
     deviceId: text(settings[SETTING_KEYS.deviceId]),
-    provision: text(settings[SETTING_KEYS.provision]).toLowerCase() === 'true',
-  };
+    provision: text(settings[SETTING_KEYS.provision]).toLowerCase() === 'true',  };
 }
 
 function profileMismatches(identity, profile) {
@@ -217,6 +242,14 @@ async function bootstrapSyncInstallation(options = {}) {
         reason: `The identity file does not match the configured profile (${mismatches.join(', ')}).`,
         mismatches,
       });
+    }
+
+    // Restore missing non-secret profile rows for older installations. The
+    // identity file is authoritative; existing settings are never changed.
+    try {
+      await backfillProfileSettings(pool, identity);
+    } catch (error) {
+      log(logger, 'warn', `sync profile settings could not be completed: ${errorMessage(error)}`);
     }
 
     return publicResult({

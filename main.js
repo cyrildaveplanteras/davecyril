@@ -15,6 +15,7 @@ const { ensurePostgresRunning, cleanupPostgres } = require('./src/js/auto-postgr
 const BusinessRules = require('./src/js/business-rules');
 const { runMigrations } = require('./src/js/pg-migrations');
 const { bootstrapSyncInstallation } = require('./src/js/sync-installation-bootstrap');
+const SyncWrite = require('./src/js/sync-write');
 
 // Earliest possible breadcrumb: proves which build actually started (and that
 // Electron reached our code at all). Written before app.whenReady(), so even a
@@ -1771,6 +1772,12 @@ ipcMain.handle('members:save', async (event, { member }) => {
           await conn.execute('UPDATE remittance_details SET AFNo = ? WHERE MemberId = ?', [afNo, member.Id]);
           await conn.execute('UPDATE remittance_details SET AFNo = ? WHERE AFNo = ? AND MemberId IS NULL', [afNo, oldAfNo]);
         }
+        await SyncWrite.recordEntityWrite(conn, {
+          entityType: 'member',
+          localId: member.Id,
+          operation: 'UPDATE',
+          actorUserId: g.session.userId || null,
+        });
         await conn.commit();
         await logDataChange(conn, 'member', member.Id, 'update', g.session.userId || null);
         broadcastDataChanged();
@@ -1809,6 +1816,12 @@ ipcMain.handle('members:save', async (event, { member }) => {
           member.ProvinceId || zdnId, member.MunicipalityId || null, member.BarangayId || null, member.HouseNo || '', member.Street || '', member.CompleteAddress || ''
         ]);
         const newMemberId = result.insertId;
+        await SyncWrite.recordEntityWrite(conn, {
+          entityType: 'member',
+          localId: newMemberId,
+          operation: 'INSERT',
+          actorUserId: g.session.userId || null,
+        });
 
         if (isHonorary) {
           await conn.execute(
@@ -1902,17 +1915,33 @@ ipcMain.handle('members:toggleStatus', async (event, { id, status }) => {
     const pool = db.getPool();
     const locked = await rejectIfLocked(pool);
     if (locked) return locked;
-    const [m] = await pool.execute('SELECT full_name, af_no, member_status FROM members WHERE Id = ?', [id]);
-    await pool.execute('UPDATE members SET member_status = ? WHERE Id = ?', [status, id]);
-    if (m.length > 0 && m[0].member_status !== status) {
-      await pool.execute(
-        "INSERT INTO notifications (member_id, type, title, message, priority) VALUES (?, 'member_status_changed', 'Member Status Changed', ?, 'warning')",
-        [id, `${m[0].full_name}'s status changed from ${m[0].member_status} to ${status}.`]
-      );
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [m] = await conn.execute('SELECT full_name, af_no, member_status FROM members WHERE Id = ?', [id]);
+      await conn.execute('UPDATE members SET member_status = ? WHERE Id = ?', [status, id]);
+      await SyncWrite.recordEntityWrite(conn, {
+        entityType: 'member',
+        localId: id,
+        operation: 'UPDATE',
+        actorUserId: g.session.userId || null,
+      });
+      if (m.length > 0 && m[0].member_status !== status) {
+        await conn.execute(
+          "INSERT INTO notifications (member_id, type, title, message, priority) VALUES (?, 'member_status_changed', 'Member Status Changed', ?, 'warning')",
+          [id, `${m[0].full_name}'s status changed from ${m[0].member_status} to ${status}.`]
+        );
+      }
+      await logDataChange(conn, 'member', id, 'status', g.session.userId || null);
+      await conn.commit();
+      broadcastDataChanged();
+      return { success: true };
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
     }
-    await logDataChange(pool, 'member', id, 'status', g.session.userId || null);
-    broadcastDataChanged();
-    return { success: true };
   } catch (error) {
     return { success: false, error: maskSqlError(error) };
   }
@@ -2925,31 +2954,54 @@ ipcMain.handle('coordinators:save', async (event, { type, coordinator }) => {
     const table = coordType === 'barangay' ? 'barangay_coordinators' : 'sales_coordinators';
     const areaField = coordType === 'barangay' ? 'BarangayAssigned' : 'AssignedArea';
     const entityType = coordType === 'barangay' ? 'barangay_coordinator' : 'sales_coordinator';
-    if (coordinator.Id) {
-      const [old] = await pool.execute(`SELECT Status FROM ${table} WHERE Id = ?`, [coordinator.Id]);
-      const areaValue = coordinator[areaField] != null ? coordinator[areaField] : (coordinator.AssignedArea || '');
-      await pool.execute(`UPDATE ${table} SET FullName=?,${areaField}=?,ContactNumber=?,Email=?,ProfilePicture=?,Status=?,UpdatedAt=NOW() WHERE Id=?`,
-        [coordinator.FullName, areaValue, coordinator.ContactNumber, coordinator.Email || '', coordinator.ProfilePicture || null, coordinator.Status || 'Active', coordinator.Id]);
-      // Notify: coordinator status changed
-      if (old.length > 0 && old[0].Status !== coordinator.Status) {
-        const label = coordType === 'barangay' ? 'Barangay Coordinator' : 'Sales Coordinator';
-        try {
-          await pool.execute(
-            "INSERT INTO notifications (member_id, type, title, message, priority, entity_type, entity_id) VALUES (NULL, 'coordinator_status_changed', 'Coordinator Status Changed', ?, 'info', 'coordinator', ?)",
-            [`${label} ${coordinator.FullName} status changed from ${old[0].Status} to ${coordinator.Status}.`, coordinator.Id]
-          );
-        } catch (_) { /* ignore */ }
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      if (coordinator.Id) {
+        const [old] = await conn.execute(`SELECT Status FROM ${table} WHERE Id = ?`, [coordinator.Id]);
+        const areaValue = coordinator[areaField] != null ? coordinator[areaField] : (coordinator.AssignedArea || '');
+        await conn.execute(`UPDATE ${table} SET FullName=?,${areaField}=?,ContactNumber=?,Email=?,ProfilePicture=?,Status=?,UpdatedAt=NOW() WHERE Id=?`,
+          [coordinator.FullName, areaValue, coordinator.ContactNumber, coordinator.Email || '', coordinator.ProfilePicture || null, coordinator.Status || 'Active', coordinator.Id]);
+        // Notify: coordinator status changed
+        if (old.length > 0 && old[0].Status !== coordinator.Status) {
+          const label = coordType === 'barangay' ? 'Barangay Coordinator' : 'Sales Coordinator';
+          try {
+            await conn.execute(
+              "INSERT INTO notifications (member_id, type, title, message, priority, entity_type, entity_id) VALUES (NULL, 'coordinator_status_changed', 'Coordinator Status Changed', ?, 'info', 'coordinator', ?)",
+              [`${label} ${coordinator.FullName} status changed from ${old[0].Status} to ${coordinator.Status}.`, coordinator.Id]
+            );
+          } catch (_) { /* ignore */ }
+        }
+        await SyncWrite.recordEntityWrite(conn, {
+          entityType,
+          localId: coordinator.Id,
+          operation: 'UPDATE',
+          actorUserId: g.session.userId || null,
+        });
+        await logDataChange(conn, entityType, coordinator.Id, 'update', g.session.userId || null);
+        await conn.commit();
+        broadcastDataChanged();
+        return { success: true, id: coordinator.Id };
+      } else {
+        const areaValue = coordinator[areaField] != null ? coordinator[areaField] : (coordinator.AssignedArea || '');
+        const [result] = await conn.execute(`INSERT INTO ${table} (FullName,${areaField},ContactNumber,Email,ProfilePicture,Status) VALUES (?,?,?,?,?,?)`,
+          [coordinator.FullName, areaValue, coordinator.ContactNumber, coordinator.Email || '', coordinator.ProfilePicture || null, coordinator.Status || 'Active']);
+        await SyncWrite.recordEntityWrite(conn, {
+          entityType,
+          localId: result.insertId,
+          operation: 'INSERT',
+          actorUserId: g.session.userId || null,
+        });
+        await logDataChange(conn, entityType, result.insertId, 'create', g.session.userId || null);
+        await conn.commit();
+        broadcastDataChanged();
+        return { success: true, id: result.insertId };
       }
-      await logDataChange(pool, entityType, coordinator.Id, 'update', g.session.userId || null);
-      broadcastDataChanged();
-      return { success: true, id: coordinator.Id };
-    } else {
-      const areaValue = coordinator[areaField] != null ? coordinator[areaField] : (coordinator.AssignedArea || '');
-      const [result] = await pool.execute(`INSERT INTO ${table} (FullName,${areaField},ContactNumber,Email,ProfilePicture,Status) VALUES (?,?,?,?,?,?)`,
-        [coordinator.FullName, areaValue, coordinator.ContactNumber, coordinator.Email || '', coordinator.ProfilePicture || null, coordinator.Status || 'Active']);
-      await logDataChange(pool, entityType, result.insertId, 'create', g.session.userId || null);
-      broadcastDataChanged();
-      return { success: true, id: result.insertId };
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
     }
   } catch (error) {
     return { success: false, error: maskSqlError(error) };
@@ -5227,18 +5279,41 @@ ipcMain.handle('branches:save', async (event, { branch }) => {
     const locked = await rejectIfLocked(pool);
     if (locked) return locked;
     const branchId = branch.Id && branch.Id !== 'null' ? branch.Id : null;
-    if (branchId) {
-      await pool.execute('UPDATE branches SET Code=?,Name=?,Address=?,ContactNo=?,Status=? WHERE Id=?',
-        [branch.Code || '', branch.Name || '', branch.Address || '', branch.ContactNo || '', branch.Status || 'Active', branchId]);
-      await logDataChange(pool, 'branch', branchId, 'update', g.session.userId || null);
-      broadcastDataChanged();
-      return { success: true, id: branchId };
-    } else {
-      const [result] = await pool.execute('INSERT INTO branches (Code,Name,Address,ContactNo,Status) VALUES (?,?,?,?,?)',
-        [branch.Code || '', branch.Name || '', branch.Address || '', branch.ContactNo || '', branch.Status || 'Active']);
-      await logDataChange(pool, 'branch', result.insertId, 'create', g.session.userId || null);
-      broadcastDataChanged();
-      return { success: true, id: result.insertId };
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      if (branchId) {
+        await conn.execute('UPDATE branches SET Code=?,Name=?,Address=?,ContactNo=?,Status=? WHERE Id=?',
+          [branch.Code || '', branch.Name || '', branch.Address || '', branch.ContactNo || '', branch.Status || 'Active', branchId]);
+        await SyncWrite.recordEntityWrite(conn, {
+          entityType: 'branch',
+          localId: branchId,
+          operation: 'UPDATE',
+          actorUserId: g.session.userId || null,
+        });
+        await logDataChange(conn, 'branch', branchId, 'update', g.session.userId || null);
+        await conn.commit();
+        broadcastDataChanged();
+        return { success: true, id: branchId };
+      } else {
+        const [result] = await conn.execute('INSERT INTO branches (Code,Name,Address,ContactNo,Status) VALUES (?,?,?,?,?)',
+          [branch.Code || '', branch.Name || '', branch.Address || '', branch.ContactNo || '', branch.Status || 'Active']);
+        await SyncWrite.recordEntityWrite(conn, {
+          entityType: 'branch',
+          localId: result.insertId,
+          operation: 'INSERT',
+          actorUserId: g.session.userId || null,
+        });
+        await logDataChange(conn, 'branch', result.insertId, 'create', g.session.userId || null);
+        await conn.commit();
+        broadcastDataChanged();
+        return { success: true, id: result.insertId };
+      }
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
     }
   } catch (error) {
     return { success: false, error: maskSqlError(error) };
@@ -5337,18 +5412,41 @@ ipcMain.handle('personnel:save', async (event, { personnel }) => {
     const locked = await rejectIfLocked(pool);
     if (locked) return locked;
     const personnelId = personnel.Id && personnel.Id !== 'null' ? personnel.Id : null;
-    if (personnelId) {
-      await pool.execute('UPDATE personnel SET FullName=?,Position=?,BranchId=?,ContactNo=?,Email=?,Status=? WHERE Id=?',
-        [personnel.FullName, personnel.Position || '', personnel.BranchId || null, personnel.ContactNo || '', personnel.Email || '', personnel.Status || 'Active', personnelId]);
-      await logDataChange(pool, 'personnel', personnelId, 'update', g.session.userId || null);
-      broadcastDataChanged();
-      return { success: true, id: personnelId };
-    } else {
-      const [result] = await pool.execute('INSERT INTO personnel (FullName,Position,BranchId,ContactNo,Email,Status) VALUES (?,?,?,?,?,?)',
-        [personnel.FullName, personnel.Position || '', personnel.BranchId || null, personnel.ContactNo || '', personnel.Email || '', personnel.Status || 'Active']);
-      await logDataChange(pool, 'personnel', result.insertId, 'create', g.session.userId || null);
-      broadcastDataChanged();
-      return { success: true, id: result.insertId };
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      if (personnelId) {
+        await conn.execute('UPDATE personnel SET FullName=?,Position=?,BranchId=?,ContactNo=?,Email=?,Status=? WHERE Id=?',
+          [personnel.FullName, personnel.Position || '', personnel.BranchId || null, personnel.ContactNo || '', personnel.Email || '', personnel.Status || 'Active', personnelId]);
+        await SyncWrite.recordEntityWrite(conn, {
+          entityType: 'personnel',
+          localId: personnelId,
+          operation: 'UPDATE',
+          actorUserId: g.session.userId || null,
+        });
+        await logDataChange(conn, 'personnel', personnelId, 'update', g.session.userId || null);
+        await conn.commit();
+        broadcastDataChanged();
+        return { success: true, id: personnelId };
+      } else {
+        const [result] = await conn.execute('INSERT INTO personnel (FullName,Position,BranchId,ContactNo,Email,Status) VALUES (?,?,?,?,?,?)',
+          [personnel.FullName, personnel.Position || '', personnel.BranchId || null, personnel.ContactNo || '', personnel.Email || '', personnel.Status || 'Active']);
+        await SyncWrite.recordEntityWrite(conn, {
+          entityType: 'personnel',
+          localId: result.insertId,
+          operation: 'INSERT',
+          actorUserId: g.session.userId || null,
+        });
+        await logDataChange(conn, 'personnel', result.insertId, 'create', g.session.userId || null);
+        await conn.commit();
+        broadcastDataChanged();
+        return { success: true, id: result.insertId };
+      }
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
     }
   } catch (error) {
     return { success: false, error: maskSqlError(error) };

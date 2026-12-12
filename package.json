@@ -32,6 +32,7 @@
     "test:sync-package": "node scripts/test-sync-package.js",
     "test:sync-schema": "node scripts/test-sync-schema.js",
     "test:sync-staging": "node scripts/test-sync-staging.js",
+    "test:sync-write": "node scripts/test-sync-write.js",
     "pack": "electron-builder --dir",
     "dist": "electron-builder",
     "dist:win": "node scripts/build-win.js"
