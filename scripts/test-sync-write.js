@@ -29,6 +29,7 @@ function read(rel) {
 }
 
 const syncWrite = require('../src/js/sync-write');
+const { CONTRACTS } = require('../src/js/sync-entity-contract');
 
 console.log('\n[static checks]');
 check('the writer does not require Electron',
@@ -37,6 +38,19 @@ check('the writer never enables sync',
   !/sync\.enabled[^\n]*true/i.test(read('src/js/sync-write.js')));
 check('main.js loads the outbox writer',
   read('main.js').includes("const SyncWrite = require('./src/js/sync-write')"));
+check('main.js records the remittance aggregate',
+  read('main.js').includes('SyncWrite.recordRemittanceWrite'));
+check('the remittance contract travels as one aggregate',
+  CONTRACTS.remittance.aggregate != null &&
+  CONTRACTS.remittance.aggregate.details.entityType === 'remittance_detail' &&
+  CONTRACTS.remittance.aggregate.details.children.commissions.entityType === 'commission_transaction');
+check('draft remittances are mutable and posted ones are append-only',
+  CONTRACTS.remittance.appendOnly === true &&
+  CONTRACTS.remittance.mutableWhen.column === 'Status' &&
+  CONTRACTS.remittance.mutableWhen.values.length === 1 &&
+  CONTRACTS.remittance.mutableWhen.values[0] === 'Draft');
+check('the applier applies aggregate children inside the event',
+  read('src/js/sync-applier.js').includes('applyAggregateChildren'));
 check('member, coordinator, branch, and personnel writes emit outbox events',
   ["entityType: 'member'", "entityType: 'branch'", "entityType: 'personnel'"]
     .every((needle) => read('main.js').includes(needle)) &&
@@ -146,6 +160,70 @@ function eventFromOutbox(row) {
     originBranchId: row.origin_branch_id == null ? null : Number(row.origin_branch_id),
     originInstallationId: String(row.origin_installation_id),
   };
+}
+
+// The single-DB test harness plays both installations. To apply a source
+// UPDATE event to the simulated remote row, point the event at the remote row's
+// UUID and business number. Real packages never need this rewrite; the source
+// and remote rows already share one UUID.
+function rebindAggregateEvent(row, targetUuid, remittanceNo) {
+  const payload = JSON.parse(JSON.stringify(row.payload));
+  payload.RemittanceNo = remittanceNo;
+  for (const detail of payload.details || []) {
+    detail.remittance_uuid = targetUuid;
+    for (const commission of detail.commissions || []) {
+      commission.remittance_uuid = targetUuid;
+    }
+  }
+  return {
+    ...eventFromOutbox(row),
+    entitySyncUuid: targetUuid,
+    payload,
+  };
+}
+
+async function applyEvent(pool, event, ownerBranchId) {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const outcome = await applyInboxEvent(conn, { event, ownerBranchId, now: NOW });
+    await conn.commit();
+    return outcome;
+  } catch (error) {
+    await conn.rollback();
+    if (error && error.name === 'EventConflict') {
+      return { status: 'CONFLICT', reason: error.message };
+    }
+    throw error;
+  } finally {
+    conn.release();
+  }
+}
+
+async function insertMemberWithOutbox(pool, { afNo, fullName, branchId }) {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [result] = await conn.execute(
+      `INSERT INTO members (af_no, registration_date, full_name, branch_id, member_status)
+       VALUES (?, '2026-12-01', ?, ?, 'Active')`,
+      [afNo, fullName, branchId]
+    );
+    const localId = Number(result.insertId);
+    const recorded = await syncWrite.recordEntityWrite(conn, {
+      entityType: 'member',
+      localId,
+      operation: 'INSERT',
+      actorUserId: 1,
+    });
+    await conn.commit();
+    return { localId, syncUuid: recorded.syncUuid };
+  } catch (error) {
+    await conn.rollback();
+    throw error;
+  } finally {
+    conn.release();
+  }
 }
 
 (async () => {
@@ -307,6 +385,360 @@ function eventFromOutbox(row) {
     const [deletedCount] = await pool.execute('SELECT COUNT(*) AS cnt FROM members WHERE "Id" = ?', [roundTripId]);
     check('the caller-controlled delete is preserved', Number(deletedCount[0].cnt) === 0);
 
+    console.log('\n[remittance aggregate insert]');
+    const aggMember = await insertMemberWithOutbox(pool, {
+      afNo: `WRT-${SUFFIX}-AGG`,
+      fullName: 'Aggregate Member',
+      branchId: katId,
+    });
+    const remitNo = `WRT-REM-${SUFFIX}-0001`;
+    let remitId;
+    let remitInsert;
+    const remitConn = await pool.getConnection();
+    try {
+      await remitConn.beginTransaction();
+      const [header] = await remitConn.execute(
+        `INSERT INTO remittances
+           ("RemittanceNo","DateDeposit","TotalDeposit","PreparedBy","BranchId","Status")
+         VALUES (?, '2026-12-10', 600, 'Test Encoder', ?, 'Draft')`,
+        [remitNo, katId]
+      );
+      remitId = Number(header.insertId);
+      await remitConn.execute(
+        `INSERT INTO remittance_details
+           ("RemittanceId","MemberId","AFNo","MemberName","SalesCoordinator",
+            "MF","MSC","HDA","Savings","Total","COM","NetDeposit")
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [remitId, aggMember.localId, `WRT-${SUFFIX}-AGG`, 'Aggregate Member', '',
+          0, 500, 0, 0, 500, 25, 475]
+      );
+      await remitConn.execute(
+        `INSERT INTO remittance_details
+           ("RemittanceId","MemberId","AFNo","MemberName","SalesCoordinator",
+            "MF","MSC","HDA","Savings","Total","COM","NetDeposit")
+         VALUES (?,NULL,?,?,?,?,?,?,?,?,?,?)`,
+        [remitId, `WRT-${SUFFIX}-WALKIN`, 'Walk-in Member', '',
+          0, 100, 50, 0, 150, 5, 145]
+      );
+      remitInsert = await syncWrite.recordRemittanceWrite(remitConn, {
+        localId: remitId,
+        operation: 'INSERT',
+        actorUserId: 1,
+      });
+      await remitConn.commit();
+    } catch (error) {
+      await remitConn.rollback();
+      throw error;
+    } finally {
+      remitConn.release();
+    }
+    check('the remittance insert assigns a sync UUID', /^[0-9a-f-]{36}$/i.test(remitInsert.syncUuid));
+    const remitInsertRow = await loadOutbox(pool, remitInsert.eventId);
+    const insertDetails = remitInsertRow.payload.details || [];
+    check('one remittance event carries every detail row', insertDetails.length === 2, insertDetails.length);
+    check('the remittance payload never carries local user ids',
+      !('PreparedById' in remitInsertRow.payload) &&
+      !('VerifiedById' in remitInsertRow.payload) &&
+      !('CreatedBy' in remitInsertRow.payload));
+    check('the remittance payload never carries the local integer key',
+      !('Id' in remitInsertRow.payload) && !('RemittanceId' in remitInsertRow.payload));
+    check('each detail points at the parent UUID',
+      insertDetails.every((detail) => detail.remittance_uuid === remitInsert.syncUuid));
+    check('the linked detail carries the member UUID',
+      insertDetails[0].member_uuid === aggMember.syncUuid);
+    check('an unlinked detail keeps a null member reference',
+      insertDetails[1].member_uuid == null);
+    check('a draft insert carries no commissions',
+      insertDetails.every((detail) => (detail.commissions || []).length === 0));
+    check('detail timestamps are carried as wall time',
+      insertDetails.every((detail) => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(detail.createdAt)));
+
+    await pool.execute('DELETE FROM remittance_details WHERE "RemittanceId" = ?', [remitId]);
+    await pool.execute('DELETE FROM remittances WHERE "Id" = ?', [remitId]);
+    const insertOutcome = await applyEvent(pool, eventFromOutbox(remitInsertRow), moId);
+    check('the remittance aggregate applies as one event', insertOutcome.status === 'APPLIED', insertOutcome);
+    const [remoteHeader] = await pool.execute(
+      'SELECT * FROM remittances WHERE sync_uuid = ?',
+      [remitInsert.syncUuid]
+    );
+    check('the remote header is recreated', remoteHeader.length === 1);
+    check('the remote retains the business number and draft status',
+      remoteHeader[0].RemittanceNo === remitNo && remoteHeader[0].Status === 'Draft');
+    check('the remote total is the aggregate total', Number(remoteHeader[0].TotalDeposit) === 600);
+    const [remoteDetails] = await pool.execute(
+      'SELECT * FROM remittance_details WHERE "RemittanceId" = ? ORDER BY "Id"',
+      [remoteHeader[0].Id]
+    );
+    check('both detail rows are recreated', remoteDetails.length === 2);
+    check('the linked detail resolves the member locally',
+      Number(remoteDetails[0].MemberId) === aggMember.localId);
+    check('the unlinked detail keeps a null member', remoteDetails[1].MemberId == null);
+
+    console.log('\n[remittance aggregate draft update]');
+    const sourceNo = `WRT-REM-${SUFFIX}-0002`;
+    let sourceId;
+    let sourceInsert;
+    let sourceUpdate;
+    const sourceConn = await pool.getConnection();
+    try {
+      await sourceConn.beginTransaction();
+      const [sourceHeader] = await sourceConn.execute(
+        `INSERT INTO remittances
+           ("RemittanceNo","DateDeposit","TotalDeposit","PreparedBy","BranchId","Status")
+         VALUES (?, '2026-12-10', 300, 'Draft Encoder', ?, 'Draft')`,
+        [sourceNo, katId]
+      );
+      sourceId = Number(sourceHeader.insertId);
+      await sourceConn.execute(
+        `INSERT INTO remittance_details
+           ("RemittanceId","MemberId","AFNo","MemberName","MF","MSC","HDA","Savings","Total","COM","NetDeposit")
+         VALUES (?,?,?,'Aggregate Member',0,300,0,0,300,15,285)`,
+        [sourceId, aggMember.localId, `WRT-${SUFFIX}-AGG`]
+      );
+      sourceInsert = await syncWrite.recordRemittanceWrite(sourceConn, {
+        localId: sourceId,
+        operation: 'INSERT',
+        actorUserId: 1,
+      });
+      await sourceConn.execute(
+        'UPDATE remittances SET "TotalDeposit" = 350, "PreparedBy" = ? WHERE "Id" = ?',
+        ['Updated Encoder', sourceId]
+      );
+      await sourceConn.execute('DELETE FROM remittance_details WHERE "RemittanceId" = ?', [sourceId]);
+      await sourceConn.execute(
+        `INSERT INTO remittance_details
+           ("RemittanceId","MemberId","AFNo","MemberName","MF","MSC","HDA","Savings","Total","COM","NetDeposit")
+         VALUES (?,?,?,'Aggregate Member',0,350,0,0,350,17.5,332.5)`,
+        [sourceId, aggMember.localId, `WRT-${SUFFIX}-AGG2`]
+      );
+      sourceUpdate = await syncWrite.recordRemittanceWrite(sourceConn, {
+        localId: sourceId,
+        operation: 'UPDATE',
+        actorUserId: 1,
+      });
+      await sourceConn.commit();
+    } catch (error) {
+      await sourceConn.rollback();
+      throw error;
+    } finally {
+      sourceConn.release();
+    }
+    check('the draft update starts from version 1', sourceUpdate.baseVersion === 1);
+    check('the draft update reuses the source remittance UUID', sourceUpdate.syncUuid === sourceInsert.syncUuid);
+    const sourceUpdateRow = await loadOutbox(pool, sourceUpdate.eventId);
+    check('the update carries the replacement detail set',
+      (sourceUpdateRow.payload.details || []).length === 1 &&
+      sourceUpdateRow.payload.details[0].AFNo === `WRT-${SUFFIX}-AGG2`);
+    check('the draft update is still marked Draft', sourceUpdateRow.payload.Status === 'Draft');
+    const reboundUpdate = rebindAggregateEvent(sourceUpdateRow, remitInsert.syncUuid, remitNo);
+    const draftOutcome = await applyEvent(pool, reboundUpdate, moId);
+    check('a draft remittance update is applied', draftOutcome.status === 'APPLIED', draftOutcome);
+    const [draftHeader] = await pool.execute(
+      'SELECT * FROM remittances WHERE sync_uuid = ?',
+      [remitInsert.syncUuid]
+    );
+    check('the draft update advances the remote version', Number(draftHeader[0].record_version) === 2);
+    check('the draft update replaces the remote total', Number(draftHeader[0].TotalDeposit) === 350);
+    const [draftDetails] = await pool.execute(
+      'SELECT * FROM remittance_details WHERE "RemittanceId" = ?',
+      [draftHeader[0].Id]
+    );
+    check('the draft update replaces the remote detail set',
+      draftDetails.length === 1 && draftDetails[0].AFNo === `WRT-${SUFFIX}-AGG2`);
+
+    console.log('\n[remittance completion and append-only]');
+    let sourceComplete;
+    const completeConn = await pool.getConnection();
+    try {
+      await completeConn.beginTransaction();
+      await completeConn.execute(
+        'UPDATE remittances SET "TotalDeposit" = 500, "Status" = \'Completed\', "PreparedBy" = ? WHERE "Id" = ?',
+        ['Final Encoder', sourceId]
+      );
+      await completeConn.execute('DELETE FROM remittance_details WHERE "RemittanceId" = ?', [sourceId]);
+      const [detail] = await completeConn.execute(
+        `INSERT INTO remittance_details
+           ("RemittanceId","MemberId","AFNo","MemberName","MF","MSC","HDA","Savings","Total","COM","NetDeposit")
+         VALUES (?,?,?,'Aggregate Member',0,500,0,0,500,25,475)`,
+        [sourceId, aggMember.localId, `WRT-${SUFFIX}-FINAL`]
+      );
+      await completeConn.execute(
+        `INSERT INTO commission_transactions
+           ("SalesCoordinatorId","MemberId","RemittanceId","RemittanceDetailId","MSCAmount",
+            "CommissionRate","CommissionAmount","NetMSCAmount","TransactionDate","Status","MSCDepositCount")
+         VALUES (NULL,?,?,?,?,5.00,?,?, '2026-12-10','Completed',1)`,
+        [aggMember.localId, sourceId, detail.insertId, 500, 25, 475]
+      );
+      sourceComplete = await syncWrite.recordRemittanceWrite(completeConn, {
+        localId: sourceId,
+        operation: 'UPDATE',
+        actorUserId: 1,
+      });
+      await completeConn.commit();
+    } catch (error) {
+      await completeConn.rollback();
+      throw error;
+    } finally {
+      completeConn.release();
+    }
+    check('the completion update starts from version 2', sourceComplete.baseVersion === 2);
+    const sourceCompleteRow = await loadOutbox(pool, sourceComplete.eventId);
+    const completedDetails = sourceCompleteRow.payload.details || [];
+    check('the completion carries the posted status', sourceCompleteRow.payload.Status === 'Completed');
+    check('the completion carries the commission row',
+      completedDetails.length === 1 && (completedDetails[0].commissions || []).length === 1);
+    const reboundComplete = rebindAggregateEvent(sourceCompleteRow, remitInsert.syncUuid, remitNo);
+    const completeOutcome = await applyEvent(pool, reboundComplete, moId);
+    check('a draft-to-completed update is applied', completeOutcome.status === 'APPLIED', completeOutcome);
+    const [completedHeader] = await pool.execute(
+      'SELECT * FROM remittances WHERE sync_uuid = ?',
+      [remitInsert.syncUuid]
+    );
+    check('the remote is now posted', completedHeader[0].Status === 'Completed');
+    check('the completion advances the remote version', Number(completedHeader[0].record_version) === 3);
+    const [completedDetailsRemote] = await pool.execute(
+      'SELECT * FROM remittance_details WHERE "RemittanceId" = ?',
+      [completedHeader[0].Id]
+    );
+    const [remoteCommissions] = await pool.execute(
+      'SELECT * FROM commission_transactions WHERE "RemittanceId" = ?',
+      [completedHeader[0].Id]
+    );
+    check('the posted detail is present once', completedDetailsRemote.length === 1);
+    check('the commission row is recreated', remoteCommissions.length === 1);
+    check('the commission values are preserved',
+      Number(remoteCommissions[0].CommissionAmount) === 25 &&
+      Number(remoteCommissions[0].NetMSCAmount) === 475 &&
+      Number(remoteCommissions[0].MSCDepositCount) === 1);
+    check('the commission points at the local detail row',
+      Number(remoteCommissions[0].RemittanceDetailId) === Number(completedDetailsRemote[0].Id));
+    check('local user columns stay null on the remote commission',
+      remoteCommissions[0].EncoderId == null);
+
+    let resave;
+    const resaveConn = await pool.getConnection();
+    try {
+      await resaveConn.beginTransaction();
+      await resaveConn.execute(
+        'UPDATE remittances SET "TotalDeposit" = 999 WHERE "Id" = ?',
+        [sourceId]
+      );
+      resave = await syncWrite.recordRemittanceWrite(resaveConn, {
+        localId: sourceId,
+        operation: 'UPDATE',
+        actorUserId: 1,
+      });
+      await resaveConn.commit();
+    } catch (error) {
+      await resaveConn.rollback();
+      throw error;
+    } finally {
+      resaveConn.release();
+    }
+    const resaveRow = await loadOutbox(pool, resave.eventId);
+    check('re-saving a posted remittance still records the attempt', resave.baseVersion === 3);
+    const reboundResave = rebindAggregateEvent(resaveRow, remitInsert.syncUuid, remitNo);
+    const resaveOutcome = await applyEvent(pool, reboundResave, moId);
+    check('a posted remittance update becomes a conflict',
+      resaveOutcome.status === 'CONFLICT', resaveOutcome);
+    const [postedAfterResave] = await pool.execute(
+      'SELECT * FROM remittances WHERE sync_uuid = ?',
+      [remitInsert.syncUuid]
+    );
+    check('the posted remittance is never overwritten',
+      Number(postedAfterResave[0].TotalDeposit) === 500 &&
+      Number(postedAfterResave[0].record_version) === 3);
+
+    console.log('\n[atomicity]');
+    await pool.execute('DROP TRIGGER IF EXISTS goldenhope_test_outbox_fail ON sync_outbox');
+    await pool.execute('DROP FUNCTION IF EXISTS goldenhope_test_outbox_fail()');
+    await pool.execute(`CREATE OR REPLACE FUNCTION goldenhope_test_outbox_fail() RETURNS trigger AS $body$
+      BEGIN
+        IF (NEW.entity_type = 'member' AND NEW.payload->>'af_no' LIKE 'ATOMIC-MEMBER-%')
+           OR (NEW.entity_type = 'remittance' AND NEW.payload->>'RemittanceNo' LIKE 'ATOMIC-REM-%') THEN
+          RAISE EXCEPTION 'forced outbox failure for atomicity test';
+        END IF;
+        RETURN NEW;
+      END;
+      $body$ LANGUAGE plpgsql`);
+    await pool.execute(
+      'CREATE TRIGGER goldenhope_test_outbox_fail BEFORE INSERT ON sync_outbox '
+      + 'FOR EACH ROW EXECUTE FUNCTION goldenhope_test_outbox_fail()'
+    );
+    try {
+      const atomicMemberAf = `ATOMIC-MEMBER-${SUFFIX}`;
+      const atomicMemberConn = await pool.getConnection();
+      let memberFailed = false;
+      try {
+        await atomicMemberConn.beginTransaction();
+        const [memberResult] = await atomicMemberConn.execute(
+          `INSERT INTO members (af_no, registration_date, full_name, branch_id, member_status)
+           VALUES (?, '2026-12-01', 'Atomicity Member', ?, 'Active')`,
+          [atomicMemberAf, katId]
+        );
+        await syncWrite.recordEntityWrite(atomicMemberConn, {
+          entityType: 'member',
+          localId: Number(memberResult.insertId),
+          operation: 'INSERT',
+        });
+        await atomicMemberConn.commit();
+      } catch (_) {
+        memberFailed = true;
+        await atomicMemberConn.rollback();
+      } finally {
+        atomicMemberConn.release();
+      }
+      check('an outbox failure aborts the member transaction', memberFailed);
+      const [atomicMembers] = await pool.execute(
+        'SELECT COUNT(*) AS cnt FROM members WHERE af_no = ?',
+        [atomicMemberAf]
+      );
+      check('the member row is rolled back with its event', Number(atomicMembers[0].cnt) === 0);
+
+      const atomicRemitNo = `ATOMIC-REM-${SUFFIX}`;
+      const atomicRemitConn = await pool.getConnection();
+      let remittanceFailed = false;
+      try {
+        await atomicRemitConn.beginTransaction();
+        const [atomicHeader] = await atomicRemitConn.execute(
+          `INSERT INTO remittances
+             ("RemittanceNo","DateDeposit","TotalDeposit","BranchId","Status")
+           VALUES (?, '2026-12-10', 100, ?, 'Draft')`,
+          [atomicRemitNo, katId]
+        );
+        await atomicRemitConn.execute(
+          `INSERT INTO remittance_details
+             ("RemittanceId","AFNo","MemberName","MSC","Total","COM","NetDeposit")
+           VALUES (?, ?, 'Atomicity Member', 100, 100, 5, 95)`,
+          [atomicHeader.insertId, `ATOMIC-${SUFFIX}`]
+        );
+        await syncWrite.recordRemittanceWrite(atomicRemitConn, {
+          localId: Number(atomicHeader.insertId),
+          operation: 'INSERT',
+        });
+        await atomicRemitConn.commit();
+      } catch (_) {
+        remittanceFailed = true;
+        await atomicRemitConn.rollback();
+      } finally {
+        atomicRemitConn.release();
+      }
+      check('an outbox failure aborts the remittance transaction', remittanceFailed);
+      const [atomicRemits] = await pool.execute(
+        'SELECT COUNT(*) AS cnt FROM remittances WHERE "RemittanceNo" = ?',
+        [atomicRemitNo]
+      );
+      const [atomicDetails] = await pool.execute(
+        'SELECT COUNT(*) AS cnt FROM remittance_details WHERE "AFNo" = ?',
+        [`ATOMIC-${SUFFIX}`]
+      );
+      check('the remittance and its details are rolled back',
+        Number(atomicRemits[0].cnt) === 0 && Number(atomicDetails[0].cnt) === 0);
+    } finally {
+      await pool.execute('DROP TRIGGER IF EXISTS goldenhope_test_outbox_fail ON sync_outbox');
+      await pool.execute('DROP FUNCTION IF EXISTS goldenhope_test_outbox_fail()');
+    }
+
     console.log('\n[schema gate]');
     await setSetting(pool, 'sync.schema.enabled', 'false');
     const gatedConn = await pool.getConnection();
@@ -342,6 +774,43 @@ function eventFromOutbox(row) {
     check('a skipped write appends no outbox row', Number(gatedOutbox[0].cnt) === 0);
     await pool.execute('DELETE FROM members WHERE "Id" = ?', [gatedId]);
     await setSetting(pool, 'sync.schema.enabled', 'true');
+
+    console.log('\n[profile gate]');
+    await pool.execute('DELETE FROM app_settings WHERE "SettingKey" = ?', ['sync.installation.branch_id']);
+    const profileConn = await pool.getConnection();
+    let profileResult;
+    let profileId;
+    try {
+      await profileConn.beginTransaction();
+      const [result] = await profileConn.execute(
+        `INSERT INTO members (af_no, registration_date, full_name, branch_id, member_status)
+         VALUES (?, '2026-12-03', 'Profile Gate Member', ?, 'Active')`,
+        [`WRT-${SUFFIX}-003`, katId]
+      );
+      profileId = Number(result.insertId);
+      profileResult = await syncWrite.recordEntityWrite(profileConn, {
+        entityType: 'member',
+        localId: profileId,
+        operation: 'INSERT',
+      });
+      await profileConn.commit();
+    } catch (error) {
+      await profileConn.rollback();
+      throw error;
+    } finally {
+      profileConn.release();
+    }
+    check('an incomplete installation profile skips the writer',
+      profileResult.skipped === true && profileResult.reason === 'INSTALLATION_PROFILE_INCOMPLETE');
+    const [profileRow] = await pool.execute('SELECT sync_uuid FROM members WHERE "Id" = ?', [profileId]);
+    check('a profile-skipped write assigns no UUID', profileRow[0].sync_uuid == null);
+    const [profileOutbox] = await pool.execute(
+      'SELECT COUNT(*) AS cnt FROM sync_outbox WHERE entity_legacy_id = ?',
+      [profileId]
+    );
+    check('a profile-skipped write appends no outbox row', Number(profileOutbox[0].cnt) === 0);
+    await pool.execute('DELETE FROM members WHERE "Id" = ?', [profileId]);
+    await setSetting(pool, 'sync.installation.branch_id', String(katId));
 
     console.log('\n[failure handling]');
     await rejects('a missing row cannot be recorded', async () => {

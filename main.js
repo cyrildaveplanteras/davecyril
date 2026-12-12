@@ -2600,6 +2600,11 @@ if (remittance.Id) {
       }
       // Store the server-computed net deposit total (never trust the renderer)
       await conn.execute('UPDATE remittances SET TotalDeposit = ? WHERE Id = ?', [netTotal, remittance.Id]);
+      await SyncWrite.recordRemittanceWrite(conn, {
+        localId: remittance.Id,
+        operation: isNewRemittance ? 'INSERT' : 'UPDATE',
+        actorUserId: userId,
+      });
       // Notify: remittance submitted
       try {
         const remittanceNo = remittance.RemittanceNo || (remittance.Id ? `REM-${remittance.Id}` : 'New');

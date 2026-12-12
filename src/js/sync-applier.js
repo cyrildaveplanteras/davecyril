@@ -8,7 +8,8 @@
 //     as REJECTED without losing the rest of the package;
 //   - processed event ids are never applied twice;
 //   - posted financial rows are append-only; an update or delete becomes a
-//     CONFLICT for owner review instead of an overwrite;
+//     CONFLICT for owner review instead of an overwrite. A Draft remittance is
+//     still mutable and travels as one aggregate with its details/commissions;
 //   - a stale update is compared field by field and recorded in
 //     sync_conflicts instead of being merged with last-write-wins;
 //   - foreign keys are resolved from UUIDs to local integer ids;
@@ -22,6 +23,7 @@
 // A dry run writes nothing: business rows, inbox statuses, conflicts, and the
 // package status all return to their previous state.
 
+const crypto = require('crypto');
 const { CONTRACTS, getContract } = require('./sync-entity-contract');
 const { SYNC_ENTITY_DEFS } = require('./sync-uuid');
 const { recordConflicts, sameValue } = require('./sync-conflicts');
@@ -36,6 +38,7 @@ const NUMERIC_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
 const INTEGER_PATTERN = /^[+-]?\d+$/;
 const OPTION_KEYS = ['packageId', 'ownerBranchId', 'now', 'dryRun'];
 const PH_TIME_ZONE = 'Asia/Manila';
+const MAX_AGGREGATE_CHILDREN = 10000;
 
 const PH_FORMATTER = new Intl.DateTimeFormat('en-CA', {
   timeZone: PH_TIME_ZONE,
@@ -104,6 +107,18 @@ function definitionFor(entityType) {
 
 function tableRef(entityType) {
   return quoteIdent(definitionFor(entityType).table);
+}
+
+// Financial rows are append-only by default. A contract may declare a narrow
+// mutable window (currently only a Draft remittance) so work in progress can
+// still be corrected before it is posted. Anything not explicitly mutable is
+// treated as posted.
+function isAppendOnly(contract, row) {
+  if (!contract.appendOnly) return false;
+  const rule = contract.mutableWhen;
+  if (!rule || row == null) return true;
+  const allowed = (rule.values || []).map((value) => String(value));
+  return !allowed.includes(String(row[rule.column]));
 }
 
 // Convert an instant to the Philippine wall-clock text used by the existing
@@ -191,16 +206,73 @@ function normalizeScalar(type, value, field) {
   }
 }
 
+function normalizeChildPayload(contract, payload, nestedSpecs, label) {
+  assertPlainObject(payload, label);
+  const fields = {};
+  const children = {};
+  let createdAt = null;
+  for (const [key, value] of Object.entries(payload)) {
+    if (key === 'createdAt') {
+      if (!contract.createdAtColumn) {
+        throw new EventRejected(`${label}.createdAt is not supported by ${contract.table}.`);
+      }
+      createdAt = normalizeTimestamp(value, `${label}.createdAt`);
+      continue;
+    }
+    if (nestedSpecs && Object.prototype.hasOwnProperty.call(nestedSpecs, key)) {
+      children[key] = normalizeChildList(nestedSpecs[key], value, `${label}.${key}`);
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(contract.columns, key)) {
+      fields[key] = normalizeScalar(contract.columns[key], value, `${label}.${key}`);
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(contract.refs, key)) {
+      fields[key] = value == null ? null : assertUuid(value, `${label}.${key}`);
+      continue;
+    }
+    throw new EventRejected(`Unknown aggregate payload field for ${contract.table}: ${key}.`);
+  }
+
+  for (const key of contract.required) {
+    if (!Object.prototype.hasOwnProperty.call(fields, key) || fields[key] == null) {
+      throw new EventRejected(`${label} is missing required field ${key}.`);
+    }
+  }
+  for (const [key, ref] of Object.entries(contract.refs)) {
+    if (ref.required && fields[key] == null) {
+      throw new EventRejected(`${label} is missing required reference ${key}.`);
+    }
+  }
+
+  return { fields, createdAt, children };
+}
+
+function normalizeChildList(spec, value, label) {
+  if (!Array.isArray(value)) throw new EventRejected(`${label} must be an array.`);
+  if (value.length > MAX_AGGREGATE_CHILDREN) {
+    throw new EventRejected(`${label} has too many rows.`);
+  }
+  const childContract = getContract(spec.entityType);
+  return value.map((item, index) => normalizeChildPayload(
+    childContract,
+    item,
+    spec.children || null,
+    `${label}[${index}]`
+  ));
+}
+
 function normalizePayload(contract, payload, operation) {
   assertPlainObject(payload, 'event.payload');
   if (operation === 'DELETE') {
     if (Object.keys(payload).length > 0) {
       throw new EventRejected('DELETE events must not carry a payload.');
     }
-    return { fields: {}, createdAt: null };
+    return { fields: {}, createdAt: null, children: {} };
   }
 
   const fields = {};
+  const children = {};
   let createdAt = null;
   for (const [key, value] of Object.entries(payload)) {
     if (key === 'createdAt') {
@@ -211,6 +283,10 @@ function normalizePayload(contract, payload, operation) {
         throw new EventRejected(`${contract.table} has no creation timestamp to receive.`);
       }
       createdAt = normalizeTimestamp(value, 'event.payload.createdAt');
+      continue;
+    }
+    if (contract.aggregate && Object.prototype.hasOwnProperty.call(contract.aggregate, key)) {
+      children[key] = normalizeChildList(contract.aggregate[key], value, `event.payload.${key}`);
       continue;
     }
     if (Object.prototype.hasOwnProperty.call(contract.columns, key)) {
@@ -237,11 +313,13 @@ function normalizePayload(contract, payload, operation) {
     }
   }
 
-  if (operation === 'UPDATE' && Object.keys(fields).length === 0) {
+  if (operation === 'UPDATE'
+      && Object.keys(fields).length === 0
+      && Object.keys(children).length === 0) {
     throw new EventRejected('UPDATE payload must contain at least one field.');
   }
 
-  return { fields, createdAt };
+  return { fields, createdAt, children };
 }
 
 function findDefinition(entityType) {
@@ -619,9 +697,6 @@ async function applyInsert(conn, options) {
 
 async function applyUpdate(conn, options) {
   const { contract, fields, event, ownerBranchId, now } = options;
-  if (contract.appendOnly) {
-    throw new EventConflict('Posted financial records are append-only; a reversal or adjustment event is required.');
-  }
   if (contract.ownerOnly && event.sourceBranchId !== ownerBranchId) {
     throw new EventConflict(`${contract.table} may only be changed by the owner installation.`);
   }
@@ -632,6 +707,9 @@ async function applyUpdate(conn, options) {
   }
   if (row.deleted_at != null) {
     throw new EventRejected('The entity is deleted locally.');
+  }
+  if (isAppendOnly(contract, row)) {
+    throw new EventConflict('Posted financial records are append-only; a reversal or adjustment event is required.');
   }
   if (contract.scope === 'global') {
     assertOriginScope(contract, row, event, ownerBranchId);
@@ -804,6 +882,139 @@ async function applyDelete(conn, options) {
   };
 }
 
+// Delete every child row of an aggregate for the given root row. Nested rows
+// are removed first so commission rows never outlive their detail.
+async function deleteAggregateChildren(conn, specs, rootLocalId) {
+  for (const spec of Object.values(specs)) {
+    if (spec.children) await deleteAggregateChildren(conn, spec.children, rootLocalId);
+    const childContract = getContract(spec.entityType);
+    await conn.execute(
+      `DELETE FROM ${quoteIdent(childContract.table)} WHERE ${quoteIdent(spec.foreignKey)} = ?`,
+      [rootLocalId]
+    );
+  }
+}
+
+// Insert one aggregate child and its nested children. The root foreign key is
+// always the local id of the aggregate parent; id-based references never travel.
+async function insertAggregateRow(conn, spec, item, context, rootLocalId, parentLocalId) {
+  const childContract = getContract(spec.entityType);
+  const childSyncUuid = crypto.randomUUID();
+  const omitRefs = spec.omitRefs || [];
+  const columns = ['sync_uuid', 'record_version', 'origin_branch_id', 'origin_installation_id'];
+  const values = [
+    childSyncUuid,
+    1,
+    context.event.sourceBranchId,
+    context.event.originInstallationId,
+  ];
+
+  for (const [key, value] of Object.entries(item.fields)) {
+    if (Object.prototype.hasOwnProperty.call(childContract.refs, key)) continue;
+    columns.push(key);
+    values.push(value);
+  }
+
+  for (const [key, ref] of Object.entries(childContract.refs)) {
+    if (!Object.prototype.hasOwnProperty.call(item.fields, key)) continue;
+    if (omitRefs.includes(key)) {
+      throw new EventRejected(`${spec.entityType} payload must not carry ${key}.`);
+    }
+    const incoming = item.fields[key];
+    if (ref.column === spec.foreignKey) {
+      if (incoming != null && incoming !== context.event.entitySyncUuid) {
+        throw new EventRejected(
+          `${spec.entityType} ${key} does not match the aggregate parent.`
+        );
+      }
+      columns.push(ref.column);
+      values.push(rootLocalId);
+      continue;
+    }
+    if (spec.parentForeignKey && ref.column === spec.parentForeignKey) {
+      columns.push(ref.column);
+      values.push(parentLocalId);
+      continue;
+    }
+    if (incoming == null) {
+      columns.push(ref.column);
+      values.push(null);
+      continue;
+    }
+    const target = await loadReference(conn, ref.entityType, incoming);
+    if (!target || target.deleted_at != null) {
+      throw new EventRejected(`Referenced ${ref.entityType} ${incoming} was not found locally.`);
+    }
+    const targetContract = getContract(ref.entityType);
+    if (context.event.sourceBranchId !== context.ownerBranchId
+        && targetContract.scope !== 'global') {
+      const branch = effectiveBranch(targetContract, target);
+      if (branch != null && branch !== context.event.sourceBranchId) {
+        throw new EventConflict(
+          `Referenced ${ref.entityType} belongs to branch ${branch}, not ${context.event.sourceBranchId}.`
+        );
+      }
+    }
+    columns.push(ref.column);
+    values.push(Number(target.local_id));
+  }
+
+  // The structural foreign keys are set from the aggregate context even when
+  // the payload omits the companion UUID (for example remittance_detail_uuid on
+  // a commission, which is implied by nesting).
+  if (!columns.includes(spec.foreignKey)) {
+    columns.push(spec.foreignKey);
+    values.push(rootLocalId);
+  }
+  if (spec.parentForeignKey && !columns.includes(spec.parentForeignKey)) {
+    columns.push(spec.parentForeignKey);
+    values.push(parentLocalId);
+  }
+
+  const childCreatedAt = item.createdAt || context.now;
+  if (childContract.createdAtColumn) {
+    columns.push(childContract.createdAtColumn);
+    values.push(childCreatedAt);
+  }
+  if (childContract.updatedAtColumn) {
+    columns.push(childContract.updatedAtColumn);
+    values.push(childCreatedAt);
+  }
+
+  const [result] = await conn.execute(
+    `INSERT INTO ${quoteIdent(childContract.table)}
+       (${columns.map(quoteIdent).join(', ')})
+     VALUES (${columns.map(() => '?').join(', ')})`,
+    values
+  );
+  let localId = Number(result.insertId) || 0;
+  if (!localId) {
+    const stored = await loadLocalRow(conn, childContract, childSyncUuid);
+    localId = stored ? Number(stored[findDefinition(spec.entityType).pk]) : 0;
+  }
+  if (!localId) throw new Error(`Could not read the inserted ${spec.entityType} row.`);
+
+  for (const [nestedKey, nestedSpec] of Object.entries(spec.children || {})) {
+    const nestedRows = item.children[nestedKey] || [];
+    for (const nestedItem of nestedRows) {
+      await insertAggregateRow(conn, nestedSpec, nestedItem, context, rootLocalId, localId);
+    }
+  }
+  return localId;
+}
+
+async function applyAggregateChildren(conn, context, rootLocalId, replace) {
+  const specs = context.contract.aggregate;
+  if (!specs) return;
+  if (replace) await deleteAggregateChildren(conn, specs, rootLocalId);
+  for (const [key, spec] of Object.entries(specs)) {
+    const rows = context.children[key] || [];
+    for (const item of rows) {
+      await insertAggregateRow(conn, spec, item, context, rootLocalId, null);
+    }
+  }
+}
+
 // Apply one inbox event inside the caller's transaction. Returns APPLIED or
 // CONFLICT. Throws EventRejected for invalid or unfulfillable events; the
 // caller rolls back the event savepoint and records the rejection.
@@ -812,12 +1023,17 @@ async function applyInboxEvent(conn, options) {
   const { event, ownerBranchId, now } = options;
   const normalized = normalizeEvent(event);
   const contract = getContract(normalized.entityType);
-  const { fields, createdAt } = normalizePayload(contract, normalized.payload, normalized.operation);
+  const { fields, createdAt, children } = normalizePayload(
+    contract,
+    normalized.payload,
+    normalized.operation
+  );
 
   const context = {
     contract,
     fields,
     createdAt,
+    children,
     event: normalized,
     ownerBranchId: ownerBranchId == null ? null : Number(ownerBranchId),
     now: now == null ? philippineTimestamp(new Date()) : normalizeTimestamp(now, 'now'),
@@ -827,6 +1043,17 @@ async function applyInboxEvent(conn, options) {
   if (normalized.operation === 'INSERT') outcome = await applyInsert(conn, context);
   else if (normalized.operation === 'UPDATE') outcome = await applyUpdate(conn, context);
   else outcome = await applyDelete(conn, context);
+
+  if (outcome.status === 'APPLIED'
+      && outcome.alreadyApplied !== true
+      && Object.keys(children).length > 0) {
+    await applyAggregateChildren(
+      conn,
+      context,
+      outcome.localId,
+      normalized.operation === 'UPDATE'
+    );
+  }
 
   return {
     eventId: normalized.eventId,

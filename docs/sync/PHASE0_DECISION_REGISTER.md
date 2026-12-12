@@ -92,7 +92,7 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 - `sync-entity-contract.js` defines the exact payload columns per entity. Local integer keys and local user-account ids never travel. References travel as UUIDs and are resolved to the receiving database's own integer ids.
 - Entity ownership rules:
   - Branch-owned rows (members, personnel) are created only by their own branch and edited only by the current owning branch. Branch reassignment is owner-only and retains the historical origin.
-  - Posted financial rows are append-only. UPDATE and DELETE attempts create review conflicts and never overwrite amounts, dates, or references.
+  - Posted financial rows are append-only. UPDATE and DELETE attempts create review conflicts and never overwrite amounts, dates, or references. A remittance is still mutable while its status is `Draft`; once `Completed`, it follows the posted append-only rule. Unknown statuses are treated as posted.
   - Global coordinators may be created by any branch; only the originating installation/branch, or the owner, may edit or delete them.
   - The `branches` reference table is owner-only.
 - Version rules: INSERT creates record version 1. UPDATE requires `baseVersion`. An equal base version applies and increments the version. An older base version is compared field by field; any carried field that differs becomes a pending `sync_conflicts` row, and an older event with no differing fields is an idempotent no-op. A base version ahead of the local record is rejected.
@@ -109,13 +109,16 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 ### Transactional outbox writes
 
 - `sync-write.js` records a synchronized row change in `sync_outbox` inside the same transaction as the business write. A business write that rolls back also removes its event.
-- The writer runs only when `sync.schema.enabled = "true"`. On an installation without the sync schema it returns `skipped: true` and changes nothing, so existing installations keep working unchanged.
+- The writer runs only when `sync.schema.enabled = "true"`. On an installation without the sync schema it returns `skipped: true` and changes nothing, so existing installations keep working unchanged. It also skips with `INSTALLATION_PROFILE_INCOMPLETE` when the identity or branch profile is missing, rather than writing an event with no origin.
 - INSERT assigns `sync_uuid`, `origin_branch_id`, and `origin_installation_id` when missing. Existing UUIDs and origins are never replaced.
 - UPDATE increments `record_version` and emits the previous version as `baseVersion`. The payload is a full contract snapshot, not only the changed columns.
 - DELETE emits an empty payload. Deletes of financial rows are not wired; they still require an explicit reversal design.
 - Payloads are projected through `sync-entity-contract`. Local integer primary keys, local user-account ids, and local user columns never leave the installation. Foreign keys are resolved to the referenced row's `sync_uuid`.
-- Application-generated timestamps use Philippine wall time. Source `CreatedAt` values are carried on INSERT only.
-- The write path is wired for member create/update and coordinator, branch, and personnel create/update. Remittance aggregates, renewals, deductions, death cases, and all deletes remain on the existing business paths until their aggregate and append-only rules are implemented.
+- A remittance travels as one aggregate event: the header, its detail rows, and each detail's commission rows. The desktop save path deletes and reinserts child rows; the writer emits one header event per save instead of child-row churn.
+- The applier replaces an aggregate's children only when the local remittance is `Draft` (or when the aggregate is first inserted). Replacing a `Completed` remittance is a conflict, and draft-to-completed transitions apply normally.
+- Aggregate children inherit the event's origin branch and installation. They receive fresh local `sync_uuid` values; no local integer ids or user ids travel. Nested commission rows resolve `SalesCoordinatorId`, `MemberId`, and `RemittanceDetailId` from the aggregate context.
+- Application-generated timestamps use Philippine wall time. Source `CreatedAt` values are carried on INSERT. Nested child rows carry their creation timestamp so a replayed update keeps the original row time.
+- The write path is wired for member create/update/status, remittance aggregate create/update, and coordinator, branch, and personnel create/update. Renewals, deductions, death cases, remittance deletes, and all other deletes remain on the existing business paths until their reversal rules are implemented.
 - The startup bootstrap restores any missing non-secret `sync.installation.*` profile row from the loaded identity file. It never overwrites an existing setting and never writes private key material.
 - Outbox writes never change `sync.enabled`; package export remains disabled.
 

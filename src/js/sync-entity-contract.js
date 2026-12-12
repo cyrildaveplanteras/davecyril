@@ -13,7 +13,8 @@
 // `scope` controls branch isolation:
 //   branch    row carries an ownership column; a branch installation may only
 //             write its own rows
-//   financial branch-owned and append-only; corrections need reversal events
+//   financial branch-owned; posted financial rows are append-only and
+//             corrections need reversal events (draft remittances stay mutable)
 //   global    shared reference data; a branch may edit only rows it originated
 //   owner     owner-maintained reference data (branches table)
 //
@@ -97,6 +98,11 @@ const CONTRACTS = {
     scope: 'financial',
     ownershipColumn: 'BranchId',
     appendOnly: true,
+    // A remittance is mutable only while it is still a Draft. Once posted as
+    // Completed it is a financial record: a later UPDATE becomes a conflict that
+    // needs a reversal/adjustment, never a silent overwrite. Unknown statuses
+    // are treated as posted.
+    mutableWhen: { column: 'Status', values: ['Draft'] },
     ownerOnly: false,
     originScoped: false,
     columns: {
@@ -109,6 +115,23 @@ const CONTRACTS = {
       Status: 'string',
     },
     refs: {},
+    // A remittance travels as one aggregate: the header plus its detail rows,
+    // and each detail carries its commission rows. This avoids child-row churn
+    // on every save (the desktop app deletes and reinserts details).
+    aggregate: {
+      details: {
+        entityType: 'remittance_detail',
+        foreignKey: 'RemittanceId',
+        children: {
+          commissions: {
+            entityType: 'commission_transaction',
+            foreignKey: 'RemittanceId',
+            parentForeignKey: 'RemittanceDetailId',
+            omitRefs: ['remittance_detail_uuid'],
+          },
+        },
+      },
+    },
     required: ['RemittanceNo', 'DateDeposit'],
     unique: [{ fields: ['RemittanceNo'], label: 'RemittanceNo' }],
     createdAtColumn: 'CreatedAt',
@@ -388,6 +411,18 @@ for (const [entityType, contract] of Object.entries(CONTRACTS)) {
   for (const type of Object.values(contract.columns)) {
     if (!PAYLOAD_TYPES.has(type)) {
       throw new Error(`Entity contract ${entityType} uses unknown type ${type}.`);
+    }
+  }
+  for (const [aggregateKey, spec] of Object.entries(contract.aggregate || {})) {
+    if (!CONTRACTS[spec.entityType]) {
+      throw new Error(`Entity contract ${entityType}.${aggregateKey} has an unknown child type.`);
+    }
+    for (const [nestedKey, nested] of Object.entries(spec.children || {})) {
+      if (!CONTRACTS[nested.entityType]) {
+        throw new Error(
+          `Entity contract ${entityType}.${aggregateKey}.${nestedKey} has an unknown child type.`
+        );
+      }
     }
   }
 }

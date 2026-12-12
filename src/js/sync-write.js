@@ -184,8 +184,10 @@ async function assignIdentity(conn, contract, row, localId, context, actorUserId
   return { syncUuid, assigned: true };
 }
 
-async function referenceUuid(conn, ref, localId) {
+async function referenceUuid(conn, ref, localId, cache) {
   if (localId == null) return null;
+  const key = `${ref.entityType}:${localId}`;
+  if (cache && cache.has(key)) return cache.get(key);
   const refContract = getContract(ref.entityType);
   const refDef = definitionFor(ref.entityType);
   const [rows] = await conn.execute(
@@ -202,22 +204,81 @@ async function referenceUuid(conn, ref, localId) {
     );
   }
   if (!isUuid(uuid)) throw new Error(`${refContract.table} row ${localId} has an invalid sync_uuid.`);
+  if (cache) cache.set(key, uuid);
   return uuid;
+}
+
+async function loadChildRows(conn, entityType, foreignKey, localId) {
+  const childContract = getContract(entityType);
+  const [rows] = await conn.execute(
+    `SELECT t.* FROM ${quoteIdent(childContract.table)} t
+      WHERE t.${quoteIdent(foreignKey)} = ?
+      ORDER BY t.${quoteIdent(childContract.pk)}`,
+    [localId]
+  );
+  return rows;
+}
+
+async function buildChildPayload(conn, spec, row, rootSyncUuid, cache) {
+  const childContract = getContract(spec.entityType);
+  const payload = {};
+  for (const [key, type] of Object.entries(childContract.columns)) {
+    payload[key] = formatValue(type, row[key]);
+  }
+  const omitRefs = spec.omitRefs || [];
+  for (const [key, ref] of Object.entries(childContract.refs)) {
+    if (omitRefs.includes(key)) continue;
+    if (ref.column === spec.foreignKey && ref.entityType === 'remittance' && rootSyncUuid) {
+      payload[key] = rootSyncUuid;
+      continue;
+    }
+    payload[key] = await referenceUuid(conn, ref, row[ref.column], cache);
+  }
+  if (childContract.createdAtColumn) {
+    const createdAt = row[childContract.createdAtColumn];
+    if (createdAt != null) payload.createdAt = formatTimestamp(createdAt);
+  }
+  for (const [key, nestedSpec] of Object.entries(spec.children || {})) {
+    const nestedForeignKey = nestedSpec.parentForeignKey || nestedSpec.foreignKey;
+    const rows = await loadChildRows(
+      conn,
+      nestedSpec.entityType,
+      nestedForeignKey,
+      row[childContract.pk]
+    );
+    payload[key] = await Promise.all(
+      rows.map((nestedRow) => buildChildPayload(conn, nestedSpec, nestedRow, rootSyncUuid, cache))
+    );
+  }
+  return payload;
+}
+
+async function buildAggregatePayload(conn, contract, row, cache) {
+  const payload = {};
+  for (const [key, spec] of Object.entries(contract.aggregate || {})) {
+    const rows = await loadChildRows(conn, spec.entityType, spec.foreignKey, row[contract.pk]);
+    payload[key] = await Promise.all(
+      rows.map((childRow) => buildChildPayload(conn, spec, childRow, row.sync_uuid, cache))
+    );
+  }
+  return payload;
 }
 
 async function buildPayload(conn, contract, row, operation) {
   if (operation === 'DELETE') return {};
   const payload = {};
+  const cache = new Map();
   for (const [key, type] of Object.entries(contract.columns)) {
     payload[key] = formatValue(type, row[key]);
   }
   for (const [key, ref] of Object.entries(contract.refs)) {
-    payload[key] = await referenceUuid(conn, ref, row[ref.column]);
+    payload[key] = await referenceUuid(conn, ref, row[ref.column], cache);
   }
   if (operation === 'INSERT' && contract.createdAtColumn) {
     const createdAt = row[contract.createdAtColumn];
     if (createdAt != null) payload.createdAt = formatTimestamp(createdAt);
   }
+  Object.assign(payload, await buildAggregatePayload(conn, contract, row, cache));
   return payload;
 }
 
@@ -253,10 +314,22 @@ async function recordEntityWrite(conn, options = {}) {
       reason: 'SYNC_SCHEMA_DISABLED',
     };
   }
+  if (context.installationId == null || context.branchId == null) {
+    return {
+      entityType,
+      localId,
+      operation,
+      skipped: true,
+      reason: 'INSTALLATION_PROFILE_INCOMPLETE',
+    };
+  }
   const row = await loadRow(conn, contract, localId);
   if (!row) throw new Error(`${contract.table} row ${localId} was not found.`);
 
   const identity = await assignIdentity(conn, contract, row, localId, context, actorUserId);
+  // Keep the in-memory snapshot in step with the row we just stamped so
+  // aggregate children can reference the header UUID without extra lookups.
+  if (row.sync_uuid == null) row.sync_uuid = identity.syncUuid;
   const previousVersion = Number(row.record_version || 1);
 
   if (operation === 'UPDATE') {
@@ -300,6 +373,15 @@ async function recordEntityWrite(conn, options = {}) {
   };
 }
 
+// Convenience wrapper for the remittance aggregate. The contract carries the
+// detail and commission rows with the header, so one call records the entire
+// save even though the desktop save path deletes and reinserts child rows.
+async function recordRemittanceWrite(conn, options = {}) {
+  assertPlainObject(options, 'options');
+  assertAllowedKeys(options, ['localId', 'operation', 'actorUserId', 'eventId'], 'options');
+  return recordEntityWrite(conn, { ...options, entityType: 'remittance' });
+}
+
 module.exports = {
   formatDate,
   formatTimestamp,
@@ -307,4 +389,5 @@ module.exports = {
   readInstallationContext,
   buildPayload,
   recordEntityWrite,
+  recordRemittanceWrite,
 };
