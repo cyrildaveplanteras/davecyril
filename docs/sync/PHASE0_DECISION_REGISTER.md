@@ -85,6 +85,22 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 - Concurrent edits to the same field create a conflict record with both values and source metadata. No global last-write-wins.
 - Owner-only fields and policy changes are distributed as signed events; branches treat them as read-only.
 
+### Inbound staging and transactional application
+
+- `sync-staging.js` stages a fully validated package into `sync_inbox`. It writes no business rows and is idempotent on package id and event id. A package id already recorded with different sender, branch, direction, or file digest is rejected rather than overwritten.
+- `sync-applier.js` applies all still-received events of one inbound package in one database transaction. Each event runs in its own savepoint, so a malformed or unfulfillable event is recorded as `REJECTED` without losing the safe events in the same package.
+- `sync-entity-contract.js` defines the exact payload columns per entity. Local integer keys and local user-account ids never travel. References travel as UUIDs and are resolved to the receiving database's own integer ids.
+- Entity ownership rules:
+  - Branch-owned rows (members, personnel) are created only by their own branch and edited only by the current owning branch. Branch reassignment is owner-only and retains the historical origin.
+  - Posted financial rows are append-only. UPDATE and DELETE attempts create review conflicts and never overwrite amounts, dates, or references.
+  - Global coordinators may be created by any branch; only the originating installation/branch, or the owner, may edit or delete them.
+  - The `branches` reference table is owner-only.
+- Version rules: INSERT creates record version 1. UPDATE requires `baseVersion`. An equal base version applies and increments the version. An older base version is compared field by field; any carried field that differs becomes a pending `sync_conflicts` row, and an older event with no differing fields is an idempotent no-op. A base version ahead of the local record is rejected.
+- Unique business references (`af_no`, `RemittanceNo`, branch `Code`, and the member/remittance renewal pair) are checked before writing. A collision becomes a conflict for review instead of a raw database error.
+- Replaying an event or a completed package is a no-op. Two concurrent applies serialize on the package row and each event is processed once.
+- Application-generated timestamps use Philippine wall time to match the existing `TIMESTAMP WITHOUT TIME ZONE` columns. Source business timestamps that already arrive as wall time are preserved exactly.
+- The applier never enables `sync.enabled` and does not verify the envelope itself. Callers must complete container, signature, sender-trust, recipient, and dependency-plan checks first.
+
 ## 6. Retention and audit
 
 - Package and acknowledgment retention target: **5 years**.
