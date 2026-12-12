@@ -352,6 +352,7 @@ module.exports = {
   TRUST_REASONS,
   normalizeRegistryEntry,
   normalizeRegistry,
+  jwkFromStoredKey,
   evaluateSenderTrust,
   findActiveKeys,
   selectRecipientKey,

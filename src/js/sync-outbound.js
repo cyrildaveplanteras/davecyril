@@ -1,0 +1,481 @@
+// Outbound package assembly for GoldenHope synchronization.
+//
+// This module turns PENDING rows from the transactional outbox into one signed
+// and encrypted package. It is deliberately not wired into main.js yet; package
+// export stays a gated, explicit action until the pilot passes.
+//
+// Guarantees:
+//   - only rows originating from this installation and branch are packaged;
+//   - the outbox rows are locked, marked PACKAGED, and linked to a CREATED
+//     sync_packages row inside one transaction;
+//   - no business row is changed;
+//   - the package manifest and the encrypted envelope share one package id;
+//   - the envelope is signed by the installation signing key and encrypted for
+//     the recipient encryption key selected from its public identity/registry;
+//   - the caller receives the envelope buffer but the module never returns or
+//     logs private key material;
+//   - writing the file and marking the package SENT are separate steps so a
+//     failed write cannot lose unsent events.
+
+const crypto = require('crypto');
+const { buildPackage } = require('./sync-package');
+const { wrapPackage } = require('./sync-envelope');
+const { jwkFromStoredKey } = require('./sync-key-registry');
+const { PACKAGE_TYPES, BUSINESS_PACKAGE_TYPES } = require('./sync-import');
+const installation = require('./sync-installation');
+
+const SCHEMA_VERSION = '1.0.0';
+const DEFAULT_EVENT_LIMIT = 100;
+const MAX_EVENT_LIMIT = 1000;
+const OPTION_KEYS = [
+  'identity',
+  'recipient',
+  'packageType',
+  'limit',
+  'now',
+];
+const SENT_OPTION_KEYS = ['packageId', 'fileName', 'fileSha256', 'envelope', 'now'];
+const RECIPIENT_KEYS = [
+  'installationId',
+  'branchId',
+  'deviceId',
+  'role',
+  'entries',
+  'encryptionKeyId',
+  'encryptionPublicKey',
+];
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+
+function isPlainObject(value) {
+  return value != null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function assertPlainObject(value, name) {
+  if (!isPlainObject(value)) throw new Error(`${name} must be a plain object.`);
+}
+
+function assertAllowedKeys(value, allowed, name) {
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) throw new Error(`${name} has unknown field: ${key}.`);
+  }
+}
+
+function assertUuid(value, name) {
+  if (typeof value !== 'string' || !UUID_PATTERN.test(value)) {
+    throw new Error(`${name} must be a UUID.`);
+  }
+  return value.toLowerCase();
+}
+
+function assertInteger(value, name, minimum) {
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < minimum) {
+    throw new Error(`${name} must be an integer >= ${minimum}.`);
+  }
+  return number;
+}
+
+function normalizeIsoUtc(value, name) {
+  const date = value instanceof Date ? value : new Date(String(value));
+  if (Number.isNaN(date.getTime())) throw new Error(`${name} must be a timestamp.`);
+  return date.toISOString();
+}
+
+// PostgreSQL returns TIMESTAMP WITHOUT TIME ZONE as Philippine wall time
+// because the pool runs with timezone=Asia/Manila. Packages carry ISO UTC.
+function philippineWallTimeToIsoUtc(value) {
+  if (value == null) throw new Error('occurred_at is missing.');
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) throw new Error('occurred_at is invalid.');
+    return value.toISOString();
+  }
+  const text = String(value).trim();
+  if (!text) throw new Error('occurred_at is missing.');
+  const normalized = text.replace(' ', 'T');
+  const withZone = /(?:Z|[+-]\d{2}:\d{2})$/.test(normalized)
+    ? normalized
+    : `${normalized}+08:00`;
+  const date = new Date(withZone);
+  if (Number.isNaN(date.getTime())) throw new Error(`occurred_at is invalid: ${text}.`);
+  return date.toISOString();
+}
+
+// Map one outbox row to the package event shape accepted by sync-package.
+// Entity ids are UUIDs; local integer ids are never used as references.
+function outboxRowToPackageEvent(row, options = {}) {
+  assertPlainObject(row, 'row');
+  assertPlainObject(options, 'options');
+  assertAllowedKeys(options, ['deviceId', 'schemaVersion'], 'options');
+  const deviceId = String(options.deviceId == null ? '' : options.deviceId).trim();
+  if (!deviceId) throw new Error('deviceId is required.');
+  const schemaVersion = options.schemaVersion || SCHEMA_VERSION;
+
+  const branchId = assertInteger(row.origin_branch_id, 'row.origin_branch_id', 1);
+  return {
+    eventId: row.event_id,
+    entityType: row.entity_type,
+    entityId: row.entity_sync_uuid,
+    entityLegacyId: row.entity_legacy_id == null ? null : Number(row.entity_legacy_id),
+    operation: row.operation,
+    sourceBranchId: branchId,
+    sourceDeviceId: deviceId,
+    baseVersion: row.base_version == null ? null : Number(row.base_version),
+    occurredAtUtc: philippineWallTimeToIsoUtc(row.occurred_at),
+    schemaVersion,
+    dependencies: [],
+    payload: row.payload,
+  };
+}
+
+function normalizeRecipient(recipient) {
+  assertPlainObject(recipient, 'recipient');
+  assertAllowedKeys(recipient, RECIPIENT_KEYS, 'recipient');
+  const installationId = assertUuid(recipient.installationId, 'recipient.installationId');
+  const branchId = assertInteger(recipient.branchId, 'recipient.branchId', 1);
+  const deviceId = String(recipient.deviceId == null ? '' : recipient.deviceId).trim();
+  if (!deviceId) throw new Error('recipient.deviceId is required.');
+
+  let entry = null;
+  if (recipient.entries != null) {
+    if (!Array.isArray(recipient.entries)) throw new Error('recipient.entries must be an array.');
+    const signing = recipient.entries.filter((item) => item.purpose === 'SIGNING');
+    const encryption = recipient.entries.filter((item) => item.purpose === 'ENCRYPTION');
+    if (signing.length !== 1 || encryption.length !== 1) {
+      throw new Error('recipient.entries must contain one signing and one encryption key.');
+    }
+    entry = encryption[0];
+    if (recipient.encryptionKeyId != null && recipient.encryptionKeyId !== entry.keyId) {
+      throw new Error('recipient.encryptionKeyId does not match the public identity.');
+    }
+    if (recipient.encryptionPublicKey != null
+        && recipient.encryptionPublicKey !== entry.publicKey) {
+      throw new Error('recipient.encryptionPublicKey does not match the public identity.');
+    }
+  } else {
+    if (recipient.encryptionKeyId == null || recipient.encryptionPublicKey == null) {
+      throw new Error('recipient needs entries or an encryption key id/public key pair.');
+    }
+    entry = {
+      keyId: String(recipient.encryptionKeyId),
+      purpose: 'ENCRYPTION',
+      algorithm: 'X25519',
+      publicKey: String(recipient.encryptionPublicKey),
+    };
+  }
+  if (entry.status != null && entry.status !== 'ACTIVE') {
+    throw new Error(`recipient encryption key is ${entry.status}, not ACTIVE.`);
+  }
+  if (entry.purpose !== 'ENCRYPTION' || entry.algorithm !== 'X25519') {
+    throw new Error('recipient key must be an active X25519 encryption key.');
+  }
+  if (typeof entry.publicKey !== 'string' || entry.publicKey.length === 0) {
+    throw new Error('recipient encryption public key is missing.');
+  }
+  const publicKey = jwkFromStoredKey(entry.publicKey, 'X25519');
+  const expectedKeyId = crypto.createHash('sha256')
+    .update(Buffer.from(publicKey.x, 'base64url'))
+    .digest('hex')
+    .slice(0, 32);
+  if (String(entry.keyId) !== `x25519-${expectedKeyId}`) {
+    throw new Error('recipient encryption key id does not match its public key.');
+  }
+
+  return {
+    installationId,
+    branchId,
+    deviceId,
+    role: recipient.role == null ? null : String(recipient.role).trim().toUpperCase(),
+    encryptionKeyId: String(entry.keyId),
+    publicKey,
+  };
+}
+
+// Build a recipient descriptor from the public identity bundle an installation
+// shares with its peers. The private half never leaves the source installation.
+function recipientFromPublicIdentity(input) {
+  const imported = installation.importPublicIdentity(input);
+  return {
+    installationId: imported.installation.installationId,
+    branchId: imported.installation.branchId,
+    deviceId: imported.installation.deviceId,
+    role: imported.installation.role,
+    entries: imported.entries,
+  };
+}
+
+function packageTypeForRole(role) {
+  if (role === 'OWNER') return 'OWNER_TO_BRANCH';
+  if (role === 'BRANCH') return 'BRANCH_TO_OWNER';
+  throw new Error(`Unsupported sender role: ${JSON.stringify(role)}.`);
+}
+
+function assertRouting(packageType, senderRole, recipientRole) {
+  if (!PACKAGE_TYPES.includes(packageType)) {
+    throw new Error(`Unsupported package type: ${JSON.stringify(packageType)}.`);
+  }
+  if (!BUSINESS_PACKAGE_TYPES.includes(packageType)) {
+    throw new Error('Only business packages can carry outbox events.');
+  }
+  if (packageType !== packageTypeForRole(senderRole)) {
+    throw new Error(`Sender role ${senderRole} must use ${packageTypeForRole(senderRole)}.`);
+  }
+  if (recipientRole != null) {
+    const expectedRecipient = packageType === 'OWNER_TO_BRANCH' ? 'BRANCH' : 'OWNER';
+    if (recipientRole !== expectedRecipient) {
+      throw new Error(`Package ${packageType} requires a ${expectedRecipient} recipient.`);
+    }
+  }
+}
+
+async function loadPendingRows(conn, limit) {
+  const [rows] = await conn.execute(
+    `SELECT id, event_id, entity_type, entity_sync_uuid, entity_legacy_id, operation,
+            base_version, payload, origin_branch_id, origin_installation_id, occurred_at
+       FROM sync_outbox
+      WHERE status = 'PENDING'
+      ORDER BY id
+      LIMIT ?
+      FOR UPDATE SKIP LOCKED`,
+    [limit]
+  );
+  return rows;
+}
+
+// Build one outbound package from PENDING outbox rows. The caller writes the
+// returned envelope to disk and then calls markPackageSent().
+async function createOutboundPackage(pool, options = {}) {
+  assertPlainObject(options, 'options');
+  assertAllowedKeys(options, OPTION_KEYS, 'options');
+  if (!pool || typeof pool.getConnection !== 'function') {
+    throw new Error('pool is required.');
+  }
+  if (options.identity == null) throw new Error('identity is required.');
+  if (options.recipient == null) throw new Error('recipient is required.');
+
+  const description = installation.describeInstallation(options.identity);
+  const recipient = normalizeRecipient(options.recipient);
+  const packageType = options.packageType || packageTypeForRole(description.role);
+  assertRouting(packageType, description.role, recipient.role);
+  const limit = options.limit == null
+    ? DEFAULT_EVENT_LIMIT
+    : assertInteger(options.limit, 'options.limit', 1);
+  if (limit > MAX_EVENT_LIMIT) {
+    throw new Error(`options.limit must not exceed ${MAX_EVENT_LIMIT}.`);
+  }
+  const createdAtUtc = normalizeIsoUtc(
+    options.now == null ? new Date() : options.now,
+    'options.now'
+  );
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const rows = await loadPendingRows(conn, limit);
+    if (rows.length === 0) {
+      await conn.rollback();
+      return {
+        ok: false,
+        reason: 'NO_PENDING_EVENTS',
+        packageId: null,
+        eventCount: 0,
+        eventIds: [],
+      };
+    }
+
+    for (const row of rows) {
+      if (String(row.origin_installation_id).toLowerCase() !== description.installationId) {
+        throw new Error(
+          `Outbox event ${row.event_id} belongs to another installation; refusing to package it.`
+        );
+      }
+      if (Number(row.origin_branch_id) !== description.branchId) {
+        throw new Error(
+          `Outbox event ${row.event_id} belongs to another branch; refusing to package it.`
+        );
+      }
+    }
+
+    const events = rows.map((row) => outboxRowToPackageEvent(row, {
+      deviceId: description.deviceId,
+    }));
+    const built = buildPackage({
+      events,
+      packageType,
+      sourceBranchId: description.branchId,
+      sourceDeviceId: description.deviceId,
+      sourceInstallationId: description.installationId,
+      intendedRecipient: {
+        installationId: recipient.installationId,
+        branchId: recipient.branchId,
+      },
+      createdAtUtc,
+      schemaVersion: SCHEMA_VERSION,
+      keyId: description.signingKeyId,
+    });
+
+    const wrapped = wrapPackage({
+      innerPayload: built.payload,
+      packageId: built.manifest.packageId,
+      createdAtUtc,
+      sender: {
+        keyId: description.signingKeyId,
+        publicKey: options.identity.keys.signing.publicKey,
+        privateKey: options.identity.keys.signing.privateKey,
+      },
+      recipient: {
+        keyId: recipient.encryptionKeyId,
+        publicKey: recipient.publicKey,
+      },
+    });
+
+    const fileSha256 = crypto.createHash('sha256').update(wrapped.envelope).digest('hex');
+    await conn.execute(
+      `INSERT INTO sync_packages
+         (package_id, direction, from_installation_id, from_branch_id,
+          to_installation_id, to_branch_id, file_sha256, signature,
+          record_count, first_event_at, last_event_at, status)
+       VALUES (?, 'OUTBOUND', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CREATED')`,
+      [
+        built.manifest.packageId,
+        description.installationId,
+        description.branchId,
+        recipient.installationId,
+        recipient.branchId,
+        fileSha256,
+        wrapped.header.signature,
+        events.length,
+        events[0].occurredAtUtc,
+        events[events.length - 1].occurredAtUtc,
+      ]
+    );
+
+    const placeholders = rows.map(() => '?').join(',');
+    await conn.execute(
+      `UPDATE sync_outbox
+          SET status = 'PACKAGED',
+              package_id = ?,
+              attempts = attempts + 1,
+              last_error = NULL
+        WHERE id IN (${placeholders})`,
+      [built.manifest.packageId, ...rows.map((row) => row.id)]
+    );
+
+    await conn.commit();
+    return {
+      ok: true,
+      packageId: built.manifest.packageId,
+      packageType,
+      envelope: wrapped.envelope,
+      manifest: built.manifest,
+      eventCount: events.length,
+      eventIds: events.map((event) => event.eventId),
+      fileSha256,
+      senderKeyId: wrapped.senderKeyId,
+      recipientKeyId: wrapped.recipientKeyId,
+      createdAtUtc,
+      oversizedForTarget: built.oversizedForTarget,
+    };
+  } catch (error) {
+    try { await conn.rollback(); } catch (_) { /* ignore */ }
+    throw error;
+  } finally {
+    conn.release();
+  }
+}
+
+// Mark a CREATED outbound package as SENT after its envelope is safely written.
+// When the envelope is supplied, its digest must match the stored one, so a
+// different file can never be labelled with an existing package id.
+async function markPackageSent(pool, options = {}) {
+  assertPlainObject(options, 'options');
+  assertAllowedKeys(options, SENT_OPTION_KEYS, 'options');
+  if (!pool || typeof pool.getConnection !== 'function') throw new Error('pool is required.');
+  const packageId = assertUuid(options.packageId, 'options.packageId');
+  let fileName = null;
+  if (options.fileName != null) {
+    fileName = String(options.fileName);
+    if (fileName.length === 0 || fileName.length > 260) {
+      throw new Error('options.fileName must be 1-260 characters.');
+    }
+  }
+  let fileSha256 = null;
+  if (options.fileSha256 != null) {
+    fileSha256 = String(options.fileSha256).toLowerCase();
+    if (!SHA256_PATTERN.test(fileSha256)) {
+      throw new Error('options.fileSha256 must be 64 lowercase hex characters.');
+    }
+  }
+  if (options.envelope != null) {
+    const envelope = Buffer.isBuffer(options.envelope)
+      ? options.envelope
+      : Buffer.from(String(options.envelope), 'utf8');
+    const computed = crypto.createHash('sha256').update(envelope).digest('hex');
+    if (fileSha256 != null && fileSha256 !== computed) {
+      throw new Error('options.fileSha256 does not match options.envelope.');
+    }
+    fileSha256 = computed;
+  }
+  const now = options.now == null ? new Date() : options.now;
+  const nowIso = normalizeIsoUtc(now, 'options.now');
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [rows] = await conn.execute(
+      `SELECT package_id, direction, status, file_sha256
+         FROM sync_packages WHERE package_id = ? FOR UPDATE`,
+      [packageId]
+    );
+    if (rows.length === 0) throw new Error(`Package ${packageId} was not found.`);
+    const row = rows[0];
+    if (row.direction !== 'OUTBOUND') throw new Error(`Package ${packageId} is not outbound.`);
+    if (!['CREATED', 'SENT'].includes(row.status)) {
+      throw new Error(`Package ${packageId} has status ${row.status} and cannot be sent.`);
+    }
+    if (row.file_sha256 && fileSha256 && row.file_sha256 !== fileSha256) {
+      throw new Error('The supplied file digest does not match the recorded package digest.');
+    }
+    const resolvedSha = fileSha256 || row.file_sha256 || null;
+    await conn.execute(
+      `UPDATE sync_packages
+          SET file_name = COALESCE(?, file_name),
+              file_sha256 = COALESCE(?, file_sha256),
+              status = 'SENT',
+              updated_at = CURRENT_TIMESTAMP
+        WHERE package_id = ?`,
+      [fileName, resolvedSha, packageId]
+    );
+    await conn.execute(
+      `UPDATE sync_outbox SET status = 'SENT'
+        WHERE package_id = ? AND status = 'PACKAGED'`,
+      [packageId]
+    );
+    await conn.commit();
+    return {
+      ok: true,
+      packageId,
+      status: 'SENT',
+      fileSha256: resolvedSha,
+      sentAtUtc: nowIso,
+    };
+  } catch (error) {
+    try { await conn.rollback(); } catch (_) { /* ignore */ }
+    throw error;
+  } finally {
+    conn.release();
+  }
+}
+
+module.exports = {
+  SCHEMA_VERSION,
+  DEFAULT_EVENT_LIMIT,
+  MAX_EVENT_LIMIT,
+  philippineWallTimeToIsoUtc,
+  outboxRowToPackageEvent,
+  recipientFromPublicIdentity,
+  normalizeRecipient,
+  createOutboundPackage,
+  markPackageSent,
+};

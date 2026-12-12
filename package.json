@@ -29,6 +29,7 @@
     "test:sync-key-registry": "node scripts/test-sync-key-registry.js",
     "test:sync-key-registry-db": "node scripts/test-sync-key-registry-db.js",
     "test:sync-numbering": "node scripts/test-sync-numbering.js",
+    "test:sync-outbound": "node scripts/test-sync-outbound.js",
     "test:sync-package": "node scripts/test-sync-package.js",
     "test:sync-schema": "node scripts/test-sync-schema.js",
     "test:sync-staging": "node scripts/test-sync-staging.js",

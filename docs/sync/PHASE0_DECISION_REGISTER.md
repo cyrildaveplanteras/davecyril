@@ -85,6 +85,17 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 - Concurrent edits to the same field create a conflict record with both values and source metadata. No global last-write-wins.
 - Owner-only fields and policy changes are distributed as signed events; branches treat them as read-only.
 
+### Outbound package assembly
+
+- `sync-outbound.js` turns PENDING `sync_outbox` rows into one package per call. It locks the selected rows (`FOR UPDATE SKIP LOCKED`), builds a v1 package, wraps it in the signed encrypted envelope, inserts a `CREATED` outbound `sync_packages` row, marks the rows `PACKAGED` with the package id, and commits. A failure rolls back both the package row and the outbox status change.
+- Only rows whose origin installation and branch match the loaded installation identity are eligible. A mismatch aborts the package instead of mixing provenance.
+- Package type follows the sender role: `OWNER` sends `OWNER_TO_BRANCH`, `BRANCH` sends `BRANCH_TO_OWNER`. Other package types are not produced from the outbox.
+- The recipient is resolved from its public identity bundle. Its active X25519 encryption key is checked against its key id; the private half never leaves the recipient installation. The sender signs with its Ed25519 key.
+- The manifest and envelope share one package id. The manifest key id is the sender signing key; the envelope signature is authoritative, and the manifest `signature` field stays null for now.
+- The envelope buffer is returned to the caller. `markPackageSent()` records the file name and SHA-256 digest and moves the package to `SENT` only after the caller has written the file. A different file cannot be labelled with an existing package id.
+- Export never changes `sync.enabled` and is not wired into `main.js`.
+- Rehearsal: `scripts/test-sync-outbound.js --db` builds a KAT branch package in one disposable database and imports it into a separate OWNER database. It covers outbox packaging, unwrap, sender trust, recipient match, staging, apply, and acknowledgment.
+
 ### Inbound staging and transactional application
 
 - `sync-staging.js` stages a fully validated package into `sync_inbox`. It writes no business rows and is idempotent on package id and event id. A package id already recorded with different sender, branch, direction, or file digest is rejected rather than overwritten.
