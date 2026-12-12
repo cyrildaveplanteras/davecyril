@@ -100,6 +100,11 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 - Replaying an event or a completed package is a no-op. Two concurrent applies serialize on the package row and each event is processed once.
 - Application-generated timestamps use Philippine wall time to match the existing `TIMESTAMP WITHOUT TIME ZONE` columns. Source business timestamps that already arrive as wall time are preserved exactly.
 - The applier never enables `sync.enabled` and does not verify the envelope itself. Callers must complete container, signature, sender-trust, recipient, and dependency-plan checks first.
+- `applyPackage({ dryRun: true })` exercises every event inside the same transaction and then rolls back. It returns the would-be applied/conflict/rejected counts and package status without writing business rows, inbox statuses, conflicts, or the package status.
+- `sync-acknowledgment.js` converts the stored inbox outcomes into the v1 ACKNOWLEDGMENT document. Applied events become `IMPORTED/OK`; conflicts become `PENDING_REVIEW/CONFLICT`; rejections carry a stable reason code such as `DEPENDENCY_MISSING`, `BUSINESS_RULE_VIOLATION`, or `VALIDATION_FAILED`.
+- A package cannot be acknowledged while any event is still `RECEIVED`. Acknowledging stores one summary row in `sync_acknowledgments`, sets the package to `ACKED`, and records the acknowledgment id in `sync_packages.ack_event_id`.
+- Rebuilding the acknowledgment for an already acknowledged package returns the same acknowledgment id, timestamp, and result list; it never creates a second acknowledgment row.
+- The acknowledgment module does not sign or encrypt. The returned document is placed inside a signed `.ghsync` container by the caller.
 
 ## 6. Retention and audit
 

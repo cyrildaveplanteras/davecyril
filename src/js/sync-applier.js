@@ -17,6 +17,10 @@
 // The module does not decide whether business synchronization is enabled. The
 // caller must have already verified the envelope, sender trust, and import plan.
 // It is not wired into main.js; sync.enabled stays false.
+//
+// Pass { dryRun: true } to exercise every event and roll the transaction back.
+// A dry run writes nothing: business rows, inbox statuses, conflicts, and the
+// package status all return to their previous state.
 
 const { CONTRACTS, getContract } = require('./sync-entity-contract');
 const { SYNC_ENTITY_DEFS } = require('./sync-uuid');
@@ -30,7 +34,7 @@ const WALL_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6}
 const ZONED_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 const NUMERIC_PATTERN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
 const INTEGER_PATTERN = /^[+-]?\d+$/;
-const OPTION_KEYS = ['packageId', 'ownerBranchId', 'now'];
+const OPTION_KEYS = ['packageId', 'ownerBranchId', 'now', 'dryRun'];
 const PH_TIME_ZONE = 'Asia/Manila';
 
 const PH_FORMATTER = new Intl.DateTimeFormat('en-CA', {
@@ -870,6 +874,9 @@ async function packageStatusCounts(conn, packageId) {
 async function applyPackage(pool, options = {}) {
   assertPlainObject(options, 'options');
   assertAllowedKeys(options, OPTION_KEYS, 'options');
+  if (options.dryRun != null && typeof options.dryRun !== 'boolean') {
+    throw new Error('options.dryRun must be a boolean.');
+  }
   const packageId = assertUuid(options.packageId, 'options.packageId');
   let ownerBranchId = null;
   if (options.ownerBranchId != null) {
@@ -878,6 +885,7 @@ async function applyPackage(pool, options = {}) {
   const applyNow = options.now == null
     ? philippineTimestamp(new Date())
     : normalizeTimestamp(options.now, 'options.now');
+  const dryRun = options.dryRun === true;
 
   const conn = await pool.getConnection();
   try {
@@ -997,12 +1005,17 @@ async function applyPackage(pool, options = {}) {
       );
     }
 
-    await conn.commit();
+    if (dryRun) {
+      await conn.rollback();
+    } else {
+      await conn.commit();
+    }
     return {
       ok: true,
       packageId,
       ownerBranchId,
-      duplicateImport: processed === 0,
+      dryRun,
+      duplicateImport: !dryRun && processed === 0,
       processed,
       applied: counts.APPLIED,
       conflicts: counts.CONFLICT,

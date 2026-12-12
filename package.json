@@ -19,6 +19,7 @@
     "sync:validate": "node scripts/sync-validate-uuids.js",
     "test:sync-backfill": "node scripts/test-sync-backfill.js",
     "test:sync-applier": "node scripts/test-sync-applier.js",
+    "test:sync-acknowledgment": "node scripts/test-sync-acknowledgment.js",
     "test:sync-conflicts": "node scripts/test-sync-conflicts.js",
     "test:sync-envelope": "node scripts/test-sync-envelope.js",
     "test:sync-events": "node scripts/test-sync-events.js",

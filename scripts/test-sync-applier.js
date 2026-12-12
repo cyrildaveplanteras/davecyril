@@ -694,6 +694,54 @@ async function seedBranch(pool, code, name, actor, originBranchId = null) {  con
     );
     check('the raced insert exists exactly once', Number(raceRows[0].cnt) === 1);
 
+    console.log('\n[dry-run preview]');
+    const previewMemberId = crypto.randomUUID();
+    const previewEvent = makeEvent(KAT, 'member', 'INSERT', previewMemberId, {
+      af_no: `TST-${SUFFIX}-PREVIEW`,
+      registration_date: '2026-12-06',
+      full_name: 'Preview Member',
+      branch_id: KAT.branchId,
+    });
+    const previewManifest = makeManifest([previewEvent], KAT);
+    await staging.stageInboundPackage(pool, {
+      manifest: previewManifest,
+      plan: makePlan(previewManifest, [previewEvent]),
+      receiver: { installationId: OWNER_INSTALLATION, branchId: OWNER.branchId },
+    });
+    const preview = await applier.applyPackage(pool, {
+      packageId: previewManifest.packageId,
+      ownerBranchId: OWNER.branchId,
+      now: NOW,
+      dryRun: true,
+    });
+    check('a dry run reports the would-be result',
+      preview.dryRun === true && preview.applied === 1 && preview.packageStatus === 'IMPORTED',
+      preview);
+    const [previewRows] = await pool.execute(
+      'SELECT COUNT(*) AS cnt FROM members WHERE sync_uuid = ?',
+      [previewMemberId]
+    );
+    check('a dry run writes no member row', Number(previewRows[0].cnt) === 0);
+    const [previewPackage] = await pool.execute(
+      'SELECT status FROM sync_packages WHERE package_id = ?',
+      [previewManifest.packageId]
+    );
+    check('a dry run leaves the package RECEIVED', previewPackage[0].status === 'RECEIVED');
+    const [previewInbox] = await pool.execute(
+      "SELECT COUNT(*) AS cnt FROM sync_inbox WHERE package_id = ? AND status = 'RECEIVED'",
+      [previewManifest.packageId]
+    );
+    check('a dry run leaves every inbox event RECEIVED',
+      Number(previewInbox[0].cnt) === 1);
+    const previewApply = await applier.applyPackage(pool, {
+      packageId: previewManifest.packageId,
+      ownerBranchId: OWNER.branchId,
+      now: NOW,
+    });
+    check('the same package applies normally after a preview',
+      previewApply.applied === 1 && previewApply.packageStatus === 'IMPORTED',
+      previewApply);
+
     console.log('\n[package status]');
     const [rejectedPackage] = await pool.execute(
       'SELECT status FROM sync_packages WHERE package_id = ?',
