@@ -16,6 +16,7 @@ const BusinessRules = require('./src/js/business-rules');
 const { runMigrations } = require('./src/js/pg-migrations');
 const { bootstrapSyncInstallation } = require('./src/js/sync-installation-bootstrap');
 const SyncWrite = require('./src/js/sync-write');
+const syncNumbering = require('./src/js/sync-numbering');
 
 // Earliest possible breadcrumb: proves which build actually started (and that
 // Electron reached our code at all). Written before app.whenReady(), so even a
@@ -48,6 +49,26 @@ function fmtLocalMonth(d) {
   if (!d) d = new Date();
   if (typeof d === 'string') d = new Date(d);
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+}
+
+// Branch-aware numbering is available once the sync schema is installed and a
+// complete branch profile exists. Returning null keeps the legacy numbering
+// path for databases without sync.
+async function getSyncNumberingProfile(conn) {
+  const [rows] = await conn.execute(
+    `SELECT "SettingKey","SettingValue" FROM app_settings
+      WHERE "SettingKey" IN ('sync.schema.enabled',
+                             'sync.installation.branch_id',
+                             'sync.installation.branch_code')`
+  );
+  const settings = {};
+  for (const row of rows) settings[row.SettingKey] = row.SettingValue;
+  if (String(settings['sync.schema.enabled'] || '').toLowerCase() !== 'true') return null;
+  const branchId = Number(settings['sync.installation.branch_id']);
+  const branchCode = String(settings['sync.installation.branch_code'] || '').trim().toUpperCase();
+  if (!Number.isInteger(branchId) || branchId < 1) return null;
+  if (!/^[A-Z0-9]{1,10}$/.test(branchCode)) return null;
+  return { branchId, branchCode };
 }
 
 // ===== MAIN-PROCESS FILE LOG =====
@@ -1689,7 +1710,20 @@ ipcMain.handle('members:save', async (event, { member }) => {
     try {
       await conn.beginTransaction();
       const zdnId = await getZdnProvinceId(conn);
-      const afNo = String(member.AFNo || '').trim();
+      let afNo = String(member.AFNo || '').trim();
+      if (!member.Id) {
+        // New members receive the next branch number inside this transaction.
+        // A manually entered legacy number is preserved; anything already in
+        // the new branch format is treated as a preview and re-allocated.
+        const numberingProfile = await getSyncNumberingProfile(conn);
+        if (numberingProfile) {
+          afNo = await syncNumbering.allocateNewMemberAfNo(
+            conn,
+            numberingProfile.branchId,
+            afNo
+          );
+        }
+      }
       if (afNo) {
         const [dupRows] = await conn.execute(
           member.Id
@@ -1807,7 +1841,7 @@ ipcMain.handle('members:save', async (event, { member }) => {
           province_id,municipality_id,barangay_id,house_no,street,complete_address)
           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
           ?,?,?,?,?,?)`, [
-          member.AFNo, regDate, renewalDate, member.District || '', member.MembershipStatus || 'Regular',
+          afNo, regDate, renewalDate, member.District || '', member.MembershipStatus || 'Regular',
           0, isHonorary ? regDate : null,
           membershipFee, msc, overallPayment,
           member.FullName || '', member.BirthDate || null, member.Age || 0, member.Gender || '', member.Occupation || '', member.Religion || '', member.Address || '', member.CivilStatus || '', member.ContactNo || '',
@@ -1834,14 +1868,14 @@ ipcMain.handle('members:save', async (event, { member }) => {
         try {
           await conn.execute(
             "INSERT INTO notifications (member_id, type, title, message, priority) VALUES (?, 'member_registered', 'New Member Registered', ?, 'info')",
-            [newMemberId, `${member.FullName} (AF No: ${member.AFNo}) has been registered as a new member. District: ${member.District || 'N/A'}.`]
+            [newMemberId, `${member.FullName} (AF No: ${afNo}) has been registered as a new member. District: ${member.District || 'N/A'}.`]
           );
         } catch (_) { /* ignore */ }
 
         await conn.commit();
         await logDataChange(conn, 'member', newMemberId, 'create', g.session.userId || null);
         broadcastDataChanged();
-        return { success: true, id: newMemberId };
+        return { success: true, id: newMemberId, afNo };
       }
     } catch (err) {
       await conn.rollback();
@@ -1988,8 +2022,24 @@ ipcMain.handle('members:nextAfNo', async (event) => {
   try {
     const g = authGuard(event);
     if (!g.ok) return { success: false, error: g.error };
-    const [rows] = await db.getPool().execute("SELECT COALESCE(MAX(CAST(REPLACE(af_no, 'GH-', '') AS INTEGER)), 0) + 1 as next_num FROM members");
-    return { success: true, afNo: String(rows[0].next_num).padStart(5, '0') };
+    const pool = db.getPool();
+    const conn = await pool.getConnection();
+    try {
+      const profile = await getSyncNumberingProfile(conn);
+      if (profile) {
+        // Preview only. The real number is allocated inside members:save so
+        // two encoders cannot receive the same value.
+        const afNo = await syncNumbering.peekAfNo(conn, profile.branchId);
+        return { success: true, afNo, format: 'branch' };
+      }
+      const [rows] = await conn.execute(
+        `SELECT COALESCE(MAX(CAST(af_no AS INTEGER)), 0) + 1 as next_num
+           FROM members WHERE af_no ~ '^[0-9]+$'`
+      );
+      return { success: true, afNo: String(rows[0].next_num).padStart(5, '0'), format: 'legacy' };
+    } finally {
+      conn.release();
+    }
   } catch (error) {
     return { success: false, error: maskSqlError(error) };
   }
@@ -2514,8 +2564,18 @@ if (remittance.Id) {
         await conn.execute('DELETE FROM remittance_details WHERE RemittanceId = ?', [remittance.Id]);
         await conn.execute('DELETE FROM commission_transactions WHERE RemittanceId = ?', [remittance.Id]);
       } else {
-        const [rows] = await conn.execute("SELECT CONCAT('REM-',TO_CHAR(CURRENT_DATE,'YYYYMM'),'-',LPAD((COALESCE(MAX(CAST(RIGHT(\"RemittanceNo\",4) AS INTEGER)),0)+1)::text,4,'0')) as \"newNo\" FROM remittances WHERE \"RemittanceNo\" LIKE CONCAT('REM-',TO_CHAR(CURRENT_DATE,'YYYYMM'),'-%')");
-        const remittanceNo = rows[0].newNo;
+        const numberingProfile = await getSyncNumberingProfile(conn);
+        let remittanceNo;
+        if (numberingProfile) {
+          remittanceNo = await syncNumbering.nextRemittanceNo(
+            conn,
+            numberingProfile.branchId,
+            new Date()
+          );
+        } else {
+          const [rows] = await conn.execute("SELECT CONCAT('REM-',TO_CHAR(CURRENT_DATE,'YYYYMM'),'-',LPAD((COALESCE(MAX(CAST(RIGHT(\"RemittanceNo\",4) AS INTEGER)),0)+1)::text,4,'0')) as \"newNo\" FROM remittances WHERE \"RemittanceNo\" LIKE CONCAT('REM-',TO_CHAR(CURRENT_DATE,'YYYYMM'),'-%')");
+          remittanceNo = rows[0].newNo;
+        }
         remittance.RemittanceNo = remittanceNo;
         const [result] = await conn.execute(`INSERT INTO remittances (RemittanceNo,DateDeposit,TotalDeposit,BranchId,PreparedBy,PreparedById,VerifiedBy,VerifiedById,CreatedBy,Status) VALUES (?,?,?,?,?,?,?,?,?,?)`,
           [remittanceNo, remittance.DateDeposit || null, remittance.TotalDeposit || null, remittance.BranchId || null, remittance.PreparedBy || '', remittance.PreparedById || null, remittance.VerifiedBy || '', remittance.VerifiedById || null, userId, status]);

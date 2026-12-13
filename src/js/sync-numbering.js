@@ -7,10 +7,11 @@
 // Historical numbers are never rewritten. Parsers accept both the new formats
 // and the legacy formats already present in the database.
 //
-// These helpers are deliberately NOT wired into main.js yet. When they are
-// wired, nextAfNo()/nextRemittanceNo() must run inside the same transaction as
-// the member/remittance insert so the counter and the business row commit
-// together. allocateCounter() locks the counter row until the caller commits.
+// These helpers are wired into main.js. nextAfNo()/nextRemittanceNo() run
+// inside the same transaction as the member/remittance insert so the counter
+// and the business row commit together. allocateCounter() locks the counter
+// row until the caller commits. The peek helpers preview the next number
+// without consuming it; they are for the form only and are never authoritative.
 
 const AF_COUNTER = 'AF';
 const REMITTANCE_COUNTER = 'REMITTANCE';
@@ -176,6 +177,16 @@ async function nextAfNo(conn, branchId) {
   return formatAfNo(code, sequence);
 }
 
+// Decide the AF number for a new member. A manually entered legacy number is
+// preserved; empty values and anything already in branch format are allocated
+// from the local counter, so an edited preview can never pin a stale number.
+async function allocateNewMemberAfNo(conn, branchId, requestedAfNo) {
+  const raw = String(requestedAfNo == null ? '' : requestedAfNo).trim();
+  const parsed = parseAfNo(raw);
+  if (raw && (!parsed || parsed.format !== 'branch')) return raw;
+  return nextAfNo(conn, branchId);
+}
+
 async function nextRemittanceNo(conn, branchId, date) {
   const code = await getBranchCode(conn, branchId);
   const period = periodFromDate(date);
@@ -188,6 +199,33 @@ async function nextRemittanceNo(conn, branchId, date) {
     minimum: maximum,
   });
   return formatRemittanceNo(code, date, sequence);
+}
+
+// Preview the number the next allocation would return, without writing. The
+// form uses this; the insert always re-allocates inside its own transaction so
+// two encoders can never store the same number.
+async function peekCounter(conn, branchId, counterName, period) {
+  const [rows] = await conn.execute(
+    `SELECT next_value FROM sync_counters
+      WHERE branch_id = ? AND counter_name = ? AND period = ?`,
+    [branchId, counterName, period]
+  );
+  return rows.length > 0 ? Number(rows[0].next_value) : null;
+}
+
+async function peekAfNo(conn, branchId) {
+  const code = await getBranchCode(conn, branchId);
+  const maximum = await getMaxAfSequence(conn, code);
+  const next = await peekCounter(conn, branchId, AF_COUNTER, '');
+  return formatAfNo(code, Math.max(maximum + 1, next == null ? 1 : next));
+}
+
+async function peekRemittanceNo(conn, branchId, date) {
+  const code = await getBranchCode(conn, branchId);
+  const period = periodFromDate(date);
+  const maximum = await getMaxRemittanceSequence(conn, code, period);
+  const next = await peekCounter(conn, branchId, REMITTANCE_COUNTER, period);
+  return formatRemittanceNo(code, date, Math.max(maximum + 1, next == null ? 1 : next));
 }
 
 module.exports = {
@@ -205,6 +243,9 @@ module.exports = {
   getMaxAfSequence,
   getMaxRemittanceSequence,
   allocateCounter,
+  allocateNewMemberAfNo,
   nextAfNo,
   nextRemittanceNo,
+  peekAfNo,
+  peekRemittanceNo,
 };

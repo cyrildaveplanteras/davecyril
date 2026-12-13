@@ -41,7 +41,9 @@ User accounts remain local to each installation. Branch users are not synchroniz
 - New remittance format: `REM-{BRANCH}-{YYYYMM}-{0001}`.
 - Sequences are branch-local and allocated transactionally through `sync_counters` in the same transaction as the business insert.
 - Historical AF and remittance numbers are immutable and are never parsed for renumbering. Legacy numeric AF values and `REM-YYYYMM-NNNN` values remain exactly as recorded.
-- The cutover to new-format numbers happens only when the write path is wired; no new numbers were issued during Phase 0.
+- The write path is wired: new members and remittances receive a branch-format number when `sync.schema.enabled` is true and the branch profile is complete. Legacy numeric AF values and `REM-YYYYMM-NNNN` values are never rewritten.
+- The member form previews the next number without consuming it (`peekAfNo`). The authoritative allocation runs inside the member insert transaction. A manually entered legacy AF number is preserved; a value already in branch format is re-allocated so two encoders can never store the same number.
+- New remittances allocate `REM-{BRANCH}-{YYYYMM}-{0001}` inside the remittance transaction. Existing remittances are never renumbered.
 
 ## 4. Installation keys and registry
 
