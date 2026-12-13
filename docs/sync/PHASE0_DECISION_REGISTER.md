@@ -149,6 +149,7 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 - Aggregate children inherit the event's origin branch and installation. They receive fresh local `sync_uuid` values; no local integer ids or user ids travel. Nested commission rows resolve `SalesCoordinatorId`, `MemberId`, and `RemittanceDetailId` from the aggregate context.
 - Application-generated timestamps use Philippine wall time. Source `CreatedAt` values are carried on INSERT. Nested child rows carry their creation timestamp so a replayed update keeps the original row time.
 - The write path is wired for member create/update/status, remittance aggregate create/update, and coordinator, branch, and personnel create/update. Renewals, deductions, death cases, remittance deletes, and all other deletes remain on the existing business paths until their reversal rules are implemented.
+- The proposed delete and correction policy is recorded in `CORRECTION_AND_DELETION_RULES.md`. It is not approved or wired. Until it is, no `DELETE` event is produced, financial deletes are rejected by the applier, and all other delete paths remain unwired.
 - The startup bootstrap restores any missing non-secret `sync.installation.*` profile row from the loaded identity file. It never overwrites an existing setting and never writes private key material.
 - Outbox writes never change `sync.enabled`; package export remains disabled.
 
@@ -194,5 +195,6 @@ Backfill validation: every synchronized table reports 100% UUIDs, zero duplicate
 4. Complete a qualified review of the cryptographic library, safeStorage behavior, key provisioning, recovery, rotation, and revocation.
 5. Define and sign the pilot acceptance criteria, including a real two-installation package exchange with test data.
 6. Keep `sync.enabled = false` until the pilot passes.
+7. Approve and implement the outbox-aware delete gate in `CORRECTION_AND_DELETION_RULES.md` before wiring renewals, deductions, death cases, or any delete. No delete or reversal path may ship before that gate.
 
 The owner key registered in this phase is suitable for controlled pilot testing. It is not a substitute for the security review required before exchanging real member or financial data.
