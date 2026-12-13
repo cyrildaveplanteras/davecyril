@@ -199,6 +199,11 @@ async function referenceUuid(conn, ref, localId, cache) {
   if (rows.length === 0) return null;
   const uuid = rows[0].sync_uuid == null ? null : String(rows[0].sync_uuid).toLowerCase();
   if (uuid == null) {
+    // Aggregate children (remittance details, commissions, damayan rows) are
+    // recreated from their parent event and intentionally carry no local UUID.
+    // An optional reference to such a row travels as null rather than blocking
+    // the business save; a required reference is still a hard error.
+    if (ref.required === false) return null;
     throw new Error(
       `${refContract.table} row ${localId} has no sync_uuid; write it through the sync outbox first.`
     );
@@ -219,6 +224,37 @@ async function loadChildRows(conn, entityType, foreignKey, localId) {
   return rows;
 }
 
+// Aggregate children often reference the same member or coordinator table once
+// per row. Load those UUIDs in one query per reference instead of one query per
+// child; on a death case with thousands of deductions this keeps the save fast.
+async function seedReferenceCache(conn, spec, rows, rootSyncUuid, cache) {
+  const childContract = getContract(spec.entityType);
+  const omitRefs = spec.omitRefs || [];
+  for (const [key, ref] of Object.entries(childContract.refs)) {
+    if (omitRefs.includes(key)) continue;
+    if (ref.column === spec.foreignKey && rootSyncUuid) continue;
+    const missing = [...new Set(
+      rows.map((row) => row[ref.column]).filter((id) => id != null)
+    )].filter((id) => !cache.has(`${ref.entityType}:${id}`));
+    if (missing.length === 0) continue;
+    const refContract = getContract(ref.entityType);
+    const refDef = definitionFor(ref.entityType);
+    const placeholders = missing.map(() => '?').join(',');
+    const [refRows] = await conn.execute(
+      `SELECT t.${quoteIdent(refDef.pk)} AS local_id, t.sync_uuid
+         FROM ${quoteIdent(refContract.table)} t
+        WHERE t.${quoteIdent(refDef.pk)} IN (${placeholders})`,
+      missing
+    );
+    for (const refRow of refRows) {
+      const uuid = refRow.sync_uuid == null ? null : String(refRow.sync_uuid).toLowerCase();
+      if (uuid != null && !isUuid(uuid)) continue;
+      if (uuid == null && ref.required !== false) continue;
+      cache.set(`${ref.entityType}:${refRow.local_id}`, uuid);
+    }
+  }
+}
+
 async function buildChildPayload(conn, spec, row, rootSyncUuid, cache) {
   const childContract = getContract(spec.entityType);
   const payload = {};
@@ -228,7 +264,7 @@ async function buildChildPayload(conn, spec, row, rootSyncUuid, cache) {
   const omitRefs = spec.omitRefs || [];
   for (const [key, ref] of Object.entries(childContract.refs)) {
     if (omitRefs.includes(key)) continue;
-    if (ref.column === spec.foreignKey && ref.entityType === 'remittance' && rootSyncUuid) {
+    if (ref.column === spec.foreignKey && rootSyncUuid) {
       payload[key] = rootSyncUuid;
       continue;
     }
@@ -246,9 +282,13 @@ async function buildChildPayload(conn, spec, row, rootSyncUuid, cache) {
       nestedForeignKey,
       row[childContract.pk]
     );
-    payload[key] = await Promise.all(
-      rows.map((nestedRow) => buildChildPayload(conn, nestedSpec, nestedRow, rootSyncUuid, cache))
-    );
+    await seedReferenceCache(conn, nestedSpec, rows, rootSyncUuid, cache);
+    // Build nested rows one at a time: they share the transaction's single
+    // connection, and pg does not support overlapping queries on it.
+    payload[key] = [];
+    for (const nestedRow of rows) {
+      payload[key].push(await buildChildPayload(conn, nestedSpec, nestedRow, rootSyncUuid, cache));
+    }
   }
   return payload;
 }
@@ -257,9 +297,11 @@ async function buildAggregatePayload(conn, contract, row, cache) {
   const payload = {};
   for (const [key, spec] of Object.entries(contract.aggregate || {})) {
     const rows = await loadChildRows(conn, spec.entityType, spec.foreignKey, row[contract.pk]);
-    payload[key] = await Promise.all(
-      rows.map((childRow) => buildChildPayload(conn, spec, childRow, row.sync_uuid, cache))
-    );
+    await seedReferenceCache(conn, spec, rows, row.sync_uuid, cache);
+    payload[key] = [];
+    for (const childRow of rows) {
+      payload[key].push(await buildChildPayload(conn, spec, childRow, row.sync_uuid, cache));
+    }
   }
   return payload;
 }

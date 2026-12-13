@@ -303,6 +303,15 @@ const CONTRACTS = {
     refs: {
       member_uuid: { column: 'MemberId', entityType: 'member', required: false },
     },
+    // A death case travels as one aggregate: the header plus every damayan
+    // deduction it created. The affected-member set is explicit, so a peer never
+    // recomputes it from its own active members.
+    aggregate: {
+      deductions: {
+        entityType: 'damayan_deduction',
+        foreignKey: 'DeathCaseId',
+      },
+    },
     required: ['DeceasedName'],
     unique: [],
     createdAtColumn: null,

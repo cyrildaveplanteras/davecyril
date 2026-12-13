@@ -2603,6 +2603,7 @@ if (remittance.Id) {
         remittance.Id = result.insertId;
       }
       const renewedMembers = new Set();
+      const renewalResults = [];
       const cfg = await getCommissionConfigSql(conn);
       let netTotal = 0;
       for (const d of details) {
@@ -2661,12 +2662,13 @@ if (remittance.Id) {
         if (statusCompleted && memberId && BusinessRules.isQualifyingMF(mf)) {
           if (!alreadyProcessedMembers.has(memberId) && !renewedMembers.has(memberId)) {
             renewedMembers.add(memberId);
-            await handleMemberRenewal(memberId, conn, {
+            const renewalResult = await handleMemberRenewal(memberId, conn, {
               remittanceId: remittance.Id,
               remittanceDetailId: detailId,
               mf,
               dateDeposit: remittance.DateDeposit || fmtLocal()
             });
+            if (renewalResult) renewalResults.push(renewalResult);
           }
         }
       }
@@ -2686,6 +2688,26 @@ if (remittance.Id) {
         operation: isNewRemittance ? 'INSERT' : 'UPDATE',
         actorUserId: userId,
       });
+      // Renewal events follow the remittance aggregate so the ledger row can
+      // resolve its remittance UUID on the receiving installation. The member
+      // snapshot follows the ledger row and carries the final renewal dates,
+      // MF lock, and honorary-year state from this save.
+      for (const renewal of renewalResults) {
+        if (renewal.renewalId) {
+          await SyncWrite.recordEntityWrite(conn, {
+            entityType: 'member_renewal',
+            localId: renewal.renewalId,
+            operation: 'INSERT',
+            actorUserId: userId,
+          });
+        }
+        await SyncWrite.recordEntityWrite(conn, {
+          entityType: 'member',
+          localId: renewal.memberId,
+          operation: 'UPDATE',
+          actorUserId: userId,
+        });
+      }
       // Notify: remittance submitted
       try {
         const remittanceNo = remittance.RemittanceNo || (remittance.Id ? `REM-${remittance.Id}` : 'New');
@@ -3300,6 +3322,12 @@ ipcMain.handle('deathcases:process', async (event, { memberId, deceasedName, dat
       const [dcResult] = await conn.execute(`INSERT INTO death_cases (MemberId,DeceasedName,DateOfDeath,CauseOfDeath,Beneficiary,TotalMembersAffected,TotalDeduction,BenefitAmount,ProcessedBy)
         VALUES (?,?,?,?,?,?,?,?,?)`, [memberId, deceasedName || '', dateOfDeath || null, causeOfDeath || null, beneficiary || '', totalMembers, totalDeduction, benefitAmount, processedBy]);
       await conn.execute('INSERT INTO damayan_deductions (DeathCaseId,MemberId,Amount) SELECT ?, Id, ? FROM members WHERE member_status = ?', [dcResult.insertId, amountPerMember, 'Active']);
+      await SyncWrite.recordEntityWrite(conn, {
+        entityType: 'death_case',
+        localId: Number(dcResult.insertId),
+        operation: 'INSERT',
+        actorUserId: g.session.userId || null,
+      });
 
       // Notify: death case filed & benefit processed
       try {
@@ -3356,6 +3384,12 @@ ipcMain.handle('deduction:bulk', async (event, { quantity, reason, month, proces
       const [dcResult] = await conn.execute(`INSERT INTO death_cases (MemberId,DeceasedName,DateOfDeath,CauseOfDeath,Beneficiary,TotalMembersAffected,TotalDeduction,ProcessedBy)
         VALUES (NULL,?,NULL,'Bulk Deduction','',?,?,?)`, [reason || `Bulk (${qty} \u00d7 \u20B15)${periodLabel}`, totalMembers, totalDeduction, processedBy]);
       await conn.execute(`INSERT INTO damayan_deductions (DeathCaseId,MemberId,Amount) SELECT ?, Id, ? FROM members ${where}`, [dcResult.insertId, amountPerMember, ...whereParams]);
+      await SyncWrite.recordEntityWrite(conn, {
+        entityType: 'death_case',
+        localId: Number(dcResult.insertId),
+        operation: 'INSERT',
+        actorUserId: g.session.userId || null,
+      });
 
       // Notify: bulk deduction processed
       try {
@@ -3408,6 +3442,12 @@ ipcMain.handle('deduction:individual', async (event, { memberId, amount, reason,
         'INSERT INTO damayan_deductions (DeathCaseId, MemberId, Amount) VALUES (?, ?, ?)',
         [dcResult.insertId, memberId, amount]
       );
+      await SyncWrite.recordEntityWrite(conn, {
+        entityType: 'death_case',
+        localId: Number(dcResult.insertId),
+        operation: 'INSERT',
+        actorUserId: g.session.userId || null,
+      });
       // Notify
       await conn.execute(
         `INSERT INTO notifications (member_id, type, title, message, priority, entity_type, entity_id)
@@ -3495,10 +3535,16 @@ ipcMain.handle('hdaDeduction:bulk', async (event, { memberIds, amount, reason, p
           skipped.push({ id: memberId, reason: 'Insufficient HDA balance', name: member[0].full_name });
           continue;
         }
-        await conn.execute(
+        const [hdaResult] = await conn.execute(
           'INSERT INTO hda_deductions (MemberId, Amount, Reason, ProcessedBy) VALUES (?, ?, ?, ?)',
           [memberId, decAmount, reason || 'HDA Deduction', processedBy]
         );
+        await SyncWrite.recordEntityWrite(conn, {
+          entityType: 'hda_deduction',
+          localId: Number(hdaResult.insertId),
+          operation: 'INSERT',
+          actorUserId: g.session.userId || null,
+        });
         // Audit log
         try {
           await logAudit(conn, processedBy, 'HDA Deduction', `HDA deduction of ₱${decAmount.toFixed(2)} for ${member[0].full_name} (${member[0].af_no || ''}). Reason: ${reason || 'N/A'}.`);
@@ -6139,13 +6185,15 @@ async function handleMemberRenewal(memberId, pool, renewal) {
     // and duplicate detail rows harmless. Once a member completes their first
     // genuine renewal, the MF selected on that renewal becomes permanent, so the
     // 2nd renewal is already locked and must reuse the same amount.
+    let renewalId = null;
     if (renewal && renewal.remittanceId != null && Number(renewal.remittanceId) >= 11) {
       const renewedAt = renewal.dateDeposit ? fmtLocal(renewal.dateDeposit) : fmtLocal(today);
-      await pool.execute(
+      const [ledgerResult] = await pool.execute(
         `INSERT INTO member_renewals (member_id, remittance_id, remittance_detail_id, mf, renewed_at)
          VALUES (?,?,?,?,?) ON CONFLICT (member_id, remittance_id) DO NOTHING`,
         [memberId, renewal.remittanceId, renewal.remittanceDetailId || null, renewal.mf, renewedAt]
       );
+      renewalId = Number(ledgerResult.insertId) || null;
     }
     const [ledgerCountRows] = await pool.execute(
       'SELECT COUNT(*) AS cnt FROM member_renewals WHERE member_id = ?',
@@ -6246,6 +6294,10 @@ async function handleMemberRenewal(memberId, pool, renewal) {
       "INSERT INTO notifications (member_id, type, title, message, priority) VALUES (?, 'renewal_success', 'Renewal Successful', ?, 'info')",
       [memberId, `${member.full_name} has successfully renewed their membership. The next renewal date is ${formatDateStr(nextRenewalStr)}.`]
     );
+
+    // The caller records the ledger row and the member snapshot in the outbox
+    // after the remittance aggregate, so remote installs can resolve both.
+    return { memberId, renewalId };
   } catch (err) {
     console.error('Renewal handler error:', err.message);
     // Rethrow so the caller (remittance save) can roll back the transaction.

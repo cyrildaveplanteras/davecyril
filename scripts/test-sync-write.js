@@ -27,6 +27,12 @@ async function rejects(name, fn) {
 function read(rel) {
   return fs.readFileSync(path.join(ROOT, rel), 'utf8');
 }
+function handlerBody(source, name) {
+  const start = source.indexOf(`ipcMain.handle('${name}'`);
+  if (start === -1) return '';
+  const next = source.indexOf('ipcMain.handle(', start + 1);
+  return source.slice(start, next === -1 ? source.length : next);
+}
 
 const syncWrite = require('../src/js/sync-write');
 const { CONTRACTS } = require('../src/js/sync-entity-contract');
@@ -55,6 +61,24 @@ check('member, coordinator, branch, and personnel writes emit outbox events',
   ["entityType: 'member'", "entityType: 'branch'", "entityType: 'personnel'"]
     .every((needle) => read('main.js').includes(needle)) &&
   (read('main.js').match(/SyncWrite\.recordEntityWrite/g) || []).length >= 8);
+check('the HDA deduction handler records one event per deduction',
+  handlerBody(read('main.js'), 'hdaDeduction:bulk').includes("entityType: 'hda_deduction'"));
+check('every death-case path records the death-case aggregate',
+  ['deathcases:process', 'deduction:bulk', 'deduction:individual']
+    .every((name) => handlerBody(read('main.js'), name).includes("entityType: 'death_case'")));
+check('damayan children travel only with their death case',
+  !read('main.js').includes("entityType: 'damayan_deduction'") &&
+  CONTRACTS.death_case.aggregate != null &&
+  CONTRACTS.death_case.aggregate.deductions.entityType === 'damayan_deduction' &&
+  CONTRACTS.death_case.aggregate.deductions.foreignKey === 'DeathCaseId');
+check('death-case handlers stamp the session actor, not the renderer user id',
+  ['deathcases:process', 'deduction:bulk', 'deduction:individual']
+    .every((name) => handlerBody(read('main.js'), name).includes('actorUserId: g.session.userId')));
+check('renewals emit a ledger event and a member snapshot after the remittance',
+  read('main.js').includes('return { memberId, renewalId };') &&
+  read('main.js').includes("entityType: 'member_renewal'") &&
+  read('main.js').indexOf('SyncWrite.recordRemittanceWrite(conn, {') <
+  read('main.js').indexOf("entityType: 'member_renewal'"));
 check('main.js never enables sync',
   !/sync\.enabled[^\n]*['\"]true['\"]/i.test(read('main.js')));
 check('payload timestamps use Philippine wall time',
@@ -648,6 +672,170 @@ async function insertMemberWithOutbox(pool, { afNo, fullName, branchId }) {
     check('the posted remittance is never overwritten',
       Number(postedAfterResave[0].TotalDeposit) === 500 &&
       Number(postedAfterResave[0].record_version) === 3);
+
+    console.log('\n[HDA deduction event]');
+    const deathMember = await insertMemberWithOutbox(pool, {
+      afNo: `WRT-${SUFFIX}-DEATH`,
+      fullName: 'Death Aggregate Member',
+      branchId: katId,
+    });
+    let hdaRecord;
+    const hdaConn = await pool.getConnection();
+    try {
+      await hdaConn.beginTransaction();
+      const [hdaResult] = await hdaConn.execute(
+        'INSERT INTO hda_deductions ("MemberId","Amount","Reason") VALUES (?,?,?)',
+        [aggMember.localId, 10, 'WRT HDA deduction']
+      );
+      hdaRecord = await syncWrite.recordEntityWrite(hdaConn, {
+        entityType: 'hda_deduction',
+        localId: Number(hdaResult.insertId),
+        operation: 'INSERT',
+        actorUserId: 1,
+      });
+      await hdaConn.commit();
+    } catch (error) {
+      await hdaConn.rollback();
+      throw error;
+    } finally {
+      hdaConn.release();
+    }
+    const hdaRow = await loadOutbox(pool, hdaRecord.eventId);
+    check('an HDA deduction emits its own event', hdaRow.entity_type === 'hda_deduction');
+    check('the HDA payload carries the member UUID and amount',
+      hdaRow.payload.member_uuid === aggMember.syncUuid &&
+      Number(hdaRow.payload.Amount) === 10 &&
+      hdaRow.payload.Reason === 'WRT HDA deduction');
+    const hdaOutcome = await applyEvent(pool, eventFromOutbox(hdaRow), moId);
+    check('the HDA event applies', hdaOutcome.status === 'APPLIED', hdaOutcome);
+    const [remoteHda] = await pool.execute(
+      'SELECT * FROM hda_deductions WHERE sync_uuid = ?', [hdaRecord.syncUuid]
+    );
+    check('the HDA row resolves the member locally',
+      remoteHda.length === 1 && Number(remoteHda[0].MemberId) === aggMember.localId);
+
+    console.log('\n[death case aggregate]');
+    let deathRecord;
+    let deathCaseId;
+    let deathCaseSyncUuid;
+    const deathConn = await pool.getConnection();
+    try {
+      await deathConn.beginTransaction();
+      const [dcResult] = await deathConn.execute(
+        `INSERT INTO death_cases
+           ("MemberId","DeceasedName","DateOfDeath","TotalMembersAffected","TotalDeduction")
+         VALUES (NULL,?,?,?,?)`,
+        ['WRT Aggregate Death', '2026-12-01', 2, 10]
+      );
+      deathCaseId = Number(dcResult.insertId);
+      await deathConn.execute(
+        `INSERT INTO damayan_deductions ("DeathCaseId","MemberId","Amount")
+         VALUES (?,?,?),(?,?,?)`,
+        [deathCaseId, aggMember.localId, 5, deathCaseId, deathMember.localId, 5]
+      );
+      deathRecord = await syncWrite.recordEntityWrite(deathConn, {
+        entityType: 'death_case',
+        localId: deathCaseId,
+        operation: 'INSERT',
+        actorUserId: 1,
+      });
+      deathCaseSyncUuid = deathRecord.syncUuid;
+      await deathConn.commit();
+    } catch (error) {
+      await deathConn.rollback();
+      throw error;
+    } finally {
+      deathConn.release();
+    }
+    const deathRow = await loadOutbox(pool, deathRecord.eventId);
+    const deathChildren = deathRow.payload.deductions || [];
+    check('one death-case event carries every deduction', deathChildren.length === 2);
+    check('each deduction points at the death-case UUID',
+      deathChildren.every((child) => child.death_case_uuid === deathCaseSyncUuid));
+    check('the deduction set is explicit',
+      deathChildren.map((child) => child.member_uuid).sort().join(',') ===
+      [aggMember.syncUuid, deathMember.syncUuid].sort().join(','));
+    const [damayanOutbox] = await pool.execute(
+      "SELECT COUNT(*) AS cnt FROM sync_outbox WHERE entity_type = 'damayan_deduction'"
+    );
+    check('children never get their own outbox events', Number(damayanOutbox[0].cnt) === 0);
+    const [sourceChildren] = await pool.execute(
+      'SELECT sync_uuid FROM damayan_deductions WHERE "DeathCaseId" = ?', [deathCaseId]
+    );
+    check('local children keep their aggregate-owned UUIDs unstamped',
+      sourceChildren.length === 2 && sourceChildren.every((row) => row.sync_uuid == null));
+    await pool.execute('DELETE FROM damayan_deductions WHERE "DeathCaseId" = ?', [deathCaseId]);
+    await pool.execute('DELETE FROM death_cases WHERE "Id" = ?', [deathCaseId]);
+    const deathOutcome = await applyEvent(pool, eventFromOutbox(deathRow), moId);
+    check('the death-case aggregate applies as one event', deathOutcome.status === 'APPLIED', deathOutcome);
+    const [remoteDeath] = await pool.execute(
+      'SELECT * FROM death_cases WHERE sync_uuid = ?', [deathCaseSyncUuid]
+    );
+    check('the remote death case exists', remoteDeath.length === 1);
+    const [remoteDeductions] = await pool.execute(
+      'SELECT * FROM damayan_deductions WHERE "DeathCaseId" = ? ORDER BY "Id"', [remoteDeath[0].Id]
+    );
+    check('both deductions are recreated', remoteDeductions.length === 2);
+    check('the recreated deductions resolve local members',
+      remoteDeductions.some((row) => Number(row.MemberId) === aggMember.localId) &&
+      remoteDeductions.some((row) => Number(row.MemberId) === deathMember.localId));
+    check('the recreated deductions receive fresh local UUIDs',
+      remoteDeductions.every((row) => row.sync_uuid != null && row.sync_uuid !== deathCaseSyncUuid));
+
+    console.log('\n[member renewal event]');
+    let renewalRecord;
+    let renewalId;
+    let renewalDetailId;
+    const renewalConn = await pool.getConnection();
+    try {
+      await renewalConn.beginTransaction();
+      const [renewalDetailResult] = await renewalConn.execute(
+        `INSERT INTO remittance_details ("RemittanceId","AFNo","MemberName","MF")
+         VALUES (?,?,?,?)`,
+        [sourceId, `WRT-${SUFFIX}-REN`, 'Renewal Member', 250]
+      );
+      renewalDetailId = Number(renewalDetailResult.insertId);
+      const [renewalResult] = await renewalConn.execute(
+        'INSERT INTO member_renewals (member_id, remittance_id, remittance_detail_id, mf, renewed_at) VALUES (?,?,?,?,?)',
+        [deathMember.localId, sourceId, renewalDetailId, 250, '2026-12-01']
+      );
+      renewalId = Number(renewalResult.insertId);
+      renewalRecord = await syncWrite.recordEntityWrite(renewalConn, {
+        entityType: 'member_renewal',
+        localId: renewalId,
+        operation: 'INSERT',
+        actorUserId: 1,
+      });
+      await renewalConn.commit();
+    } catch (error) {
+      await renewalConn.rollback();
+      throw error;
+    } finally {
+      renewalConn.release();
+    }
+    const renewalRow = await loadOutbox(pool, renewalRecord.eventId);
+    check('the renewal payload carries member and remittance UUIDs',
+      renewalRow.payload.member_uuid === deathMember.syncUuid &&
+      renewalRow.payload.remittance_uuid === sourceInsert.syncUuid);
+    check('an optional unstamped aggregate-child reference travels as null',
+      Object.prototype.hasOwnProperty.call(renewalRow.payload, 'remittance_detail_uuid') &&
+      renewalRow.payload.remittance_detail_uuid == null);
+    check('the renewal payload carries the ledger values',
+      Number(renewalRow.payload.mf) === 250 &&
+      renewalRow.payload.renewed_at === '2026-12-01');
+    await pool.execute('DELETE FROM member_renewals WHERE id = ?', [renewalId]);
+    const renewalOutcome = await applyEvent(pool, eventFromOutbox(renewalRow), moId);
+    check('the renewal event applies', renewalOutcome.status === 'APPLIED', renewalOutcome);
+    const [remoteRenewal] = await pool.execute(
+      'SELECT * FROM member_renewals WHERE sync_uuid = ?', [renewalRecord.syncUuid]
+    );
+    check('the renewal resolves local member and remittance ids',
+      remoteRenewal.length === 1 &&
+      Number(remoteRenewal[0].member_id) === deathMember.localId &&
+      Number(remoteRenewal[0].remittance_id) === sourceId);
+    check('the remote renewal has no local detail id',
+      remoteRenewal[0].remittance_detail_id == null);
+    await pool.execute('DELETE FROM remittance_details WHERE "Id" = ?', [renewalDetailId]);
 
     console.log('\n[atomicity]');
     await pool.execute('DROP TRIGGER IF EXISTS goldenhope_test_outbox_fail ON sync_outbox');

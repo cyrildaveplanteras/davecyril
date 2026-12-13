@@ -8,9 +8,10 @@ Companions: `PHASE0_DECISION_REGISTER.md`, `PILOT_RUNBOOK_KAT.md`
 This document records the decision that closed the open item in the register.
 The v1 gate (R1–R4 and R8) is implemented: a local delete cancels only wholly
 pending outbox rows, every other delete is refused, and the applier rejects
-every `DELETE` event. Renewals, deductions, death cases, and remittance inserts
-remain on the existing business paths and are not yet wired. `sync.enabled`
-stays `false` during the pilot, and no delete or correction event is produced.
+every `DELETE` event. Renewals, HDA deductions, and death cases are now wired as
+insert-only events; remittance deletes and all other deletes still run on the
+existing business paths behind the gate. `sync.enabled` stays `false` during the
+pilot, and no delete or correction event is produced.
 
 ## 1. Scope
 
@@ -32,9 +33,9 @@ existing business rule.
 | Member delete | Hard deletes the member, HDA deductions, commissions, death cases, damayan deductions, and remittance details; recomputes affected remittance totals | Gated locally (R2/R3); no `DELETE` event |
 | Remittance save | Draft or Completed; details and commissions are deleted and reinserted on every save | Wired as one aggregate event |
 | Remittance delete | Allowed for any status; marks commissions `Reversed`, rolls back renewal dates, hard deletes details and the header | Gated locally (R4); no `DELETE` event; the applier rejects every remittance delete |
-| Renewal ledger and member updates | `handleMemberRenewal` inserts `member_renewals` and updates renewal dates, MF lock, honorary years/status inside a remittance save | Not wired; the remittance aggregate carries only details and commissions |
-| Death case, bulk deduction, individual deduction | Insert one `death_cases` row plus one `damayan_deductions` row per affected active member | Not wired |
-| HDA deduction | Insert one `hda_deductions` row per eligible member | Not wired |
+| Renewal ledger and member updates | `handleMemberRenewal` inserts `member_renewals` and updates renewal dates, MF lock, honorary years/status inside a remittance save | Wired: one ledger INSERT and one member UPDATE per renewed member, after the remittance aggregate |
+| Death case, bulk deduction, individual deduction | Insert one `death_cases` row plus one `damayan_deductions` row per affected active member | Wired as one aggregate event carrying the explicit affected-member set |
+| HDA deduction | Insert one `hda_deductions` row per eligible member | Wired: one INSERT event per deduction |
 | Coordinator, personnel, branch delete | Hard delete | Gated locally (R2); no `DELETE` event |
 | Applier `DELETE` | Refuses every delete event in v1; the tombstone branch is kept behind a disabled flag for the future policy | No producer emits `DELETE` today |
 
@@ -73,7 +74,8 @@ remittance data, not just the member row.
   result.
 - **F4.** Bulk death cases and deductions snapshot the active member set at
   process time. A peer applying the same command later could affect a different
-  set; the original affected set must travel explicitly.
+  set; the original affected set must travel explicitly. The death-case
+  aggregate now carries that set.
 - **F5.** Member deletion is a cascade that touches financial history and
   exported aggregates.
 
