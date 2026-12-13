@@ -1,15 +1,16 @@
 # GoldenHope Sync — Correction and Deletion Rules
 
-Status: **Proposed — owner approval required before implementation**
-Date: 2026-12-13
+Status: **Approved for implementation (v1 deletion gate)**
+Approval date: **2026-12-13**
+Approval basis: owner selection of the proposed v1 policy in the OpenCode session.
 Companions: `PHASE0_DECISION_REGISTER.md`, `PILOT_RUNBOOK_KAT.md`
 
-This document closes the open decision left in the register: renewals,
-deductions, death cases, remittance deletes, and all other deletes remain on the
-existing business paths until their reversal rules are implemented.
-
-No code in this document is wired. `sync.enabled` stays `false` during the
-pilot, and no delete or correction path is connected to the outbox.
+This document records the decision that closed the open item in the register.
+The v1 gate (R1–R4 and R8) is implemented: a local delete cancels only wholly
+pending outbox rows, every other delete is refused, and the applier rejects
+every `DELETE` event. Renewals, deductions, death cases, and remittance inserts
+remain on the existing business paths and are not yet wired. `sync.enabled`
+stays `false` during the pilot, and no delete or correction event is produced.
 
 ## 1. Scope
 
@@ -28,14 +29,14 @@ existing business rule.
 | Path | Behavior today | Sync wiring |
 |---|---|---|
 | Member create/update/status | Normal member form and status toggle | Wired (`members:save`, `members:toggleStatus`) |
-| Member delete | Hard deletes the member, HDA deductions, commissions, death cases, damayan deductions, and remittance details; recomputes affected remittance totals | Not wired |
+| Member delete | Hard deletes the member, HDA deductions, commissions, death cases, damayan deductions, and remittance details; recomputes affected remittance totals | Gated locally (R2/R3); no `DELETE` event |
 | Remittance save | Draft or Completed; details and commissions are deleted and reinserted on every save | Wired as one aggregate event |
-| Remittance delete | Allowed for any status; marks commissions `Reversed`, rolls back renewal dates, hard deletes details and the header | Not wired; applier rejects every remittance delete |
+| Remittance delete | Allowed for any status; marks commissions `Reversed`, rolls back renewal dates, hard deletes details and the header | Gated locally (R4); no `DELETE` event; the applier rejects every remittance delete |
 | Renewal ledger and member updates | `handleMemberRenewal` inserts `member_renewals` and updates renewal dates, MF lock, honorary years/status inside a remittance save | Not wired; the remittance aggregate carries only details and commissions |
 | Death case, bulk deduction, individual deduction | Insert one `death_cases` row plus one `damayan_deductions` row per affected active member | Not wired |
 | HDA deduction | Insert one `hda_deductions` row per eligible member | Not wired |
-| Coordinator, personnel, branch delete | Hard delete | Not wired |
-| Applier `DELETE` | Soft-deletes non-financial rows by setting `deleted_at`; rejects append-only financial rows | No producer emits `DELETE` today |
+| Coordinator, personnel, branch delete | Hard delete | Gated locally (R2); no `DELETE` event |
+| Applier `DELETE` | Refuses every delete event in v1; the tombstone branch is kept behind a disabled flag for the future policy | No producer emits `DELETE` today |
 
 Two properties of the current code make this gate necessary:
 
@@ -94,8 +95,10 @@ transaction as the business delete:
 1. collect the `sync_uuid` values of the row and every row the existing delete
    path removes or updates;
 2. lock their outbox rows and check the status;
-3. if any row is `PACKAGED`, `SENT`, or `ACKED`, refuse the delete with a stable
-   operator message such as `SYNC_DELETE_BLOCKED_EXPORTED`;
+3. if any row is not `PENDING` (for example `PACKAGED`, `SENT`, `ACKED`, or
+   `FAILED`), refuse the delete with a stable operator code:
+   `SYNC_DELETE_BLOCKED_EXPORTED` for an exported event, or
+   `SYNC_DELETE_BLOCKED_AGGREGATE` for a surviving aggregate;
 4. otherwise delete the `PENDING` outbox rows and run the existing delete
    unchanged.
 
@@ -196,6 +199,12 @@ row that no longer exists locally.
 
 ## 7. Implementation plan after approval
 
+Status as of 2026-12-13: steps 1–4 are implemented and tested. The full
+25-suite sweep passes. A read-only rehearsal against a restored production copy
+(3,320 members, 164 remittances) produced cancel/protect sets that exactly
+matched independent SQL, with no business rows changed. Insert wiring in step 5
+has not started.
+
 1. Add the outbox cancellation helper with unit and database tests. No business
    path calls it yet.
 2. Gate `remittances:delete` and `members:delete` (R2–R4) with transactional
@@ -210,10 +219,13 @@ row that no longer exists locally.
 
 ## 8. Approval checklist
 
-- [ ] Approve R1–R9 as the v1 policy.
-- [ ] Confirm that a never-exported Completed remittance may still be deleted
+- [x] Approve R1–R9 as the v1 policy.
+- [x] Confirm that a never-exported Completed remittance may still be deleted
       (recommended, preserves current behavior) rather than blocking all
       completed deletes immediately.
-- [ ] Confirm the applier rejects every `DELETE` event in v1.
-- [ ] Confirm no reversal/adjustment UI or event is built for v1.
-- [ ] Approve the implementation order in section 7.
+- [x] Confirm the applier rejects every `DELETE` event in v1.
+- [x] Confirm no reversal/adjustment UI or event is built for v1.
+- [x] Approve the implementation order in section 7.
+
+The v2 reversal/adjustment model in section 5 remains a proposal. Nothing in v2
+is approved or implemented by this checklist.

@@ -7,9 +7,9 @@
 //   - every event runs inside its own savepoint, so one bad event is recorded
 //     as REJECTED without losing the rest of the package;
 //   - processed event ids are never applied twice;
-//   - posted financial rows are append-only; an update or delete becomes a
-//     CONFLICT for owner review instead of an overwrite. A Draft remittance is
-//     still mutable and travels as one aggregate with its details/commissions;
+//   - posted financial rows are append-only; an update becomes a CONFLICT for
+//     owner review. DELETE events are refused in v1 because business queries do
+//     not honor deleted_at yet;
 //   - a stale update is compared field by field and recorded in
 //     sync_conflicts instead of being merged with last-write-wins;
 //   - foreign keys are resolved from UUIDs to local integer ids;
@@ -39,6 +39,10 @@ const INTEGER_PATTERN = /^[+-]?\d+$/;
 const OPTION_KEYS = ['packageId', 'ownerBranchId', 'now', 'dryRun'];
 const PH_TIME_ZONE = 'Asia/Manila';
 const MAX_AGGREGATE_CHILDREN = 10000;
+// v1 gate: business queries do not filter deleted_at yet, so no DELETE event is
+// applied. The tombstone code below is kept for the future tombstone policy;
+// flip this flag only together with the query/report changes that policy needs.
+const ALLOW_DELETES = false;
 
 const PH_FORMATTER = new Intl.DateTimeFormat('en-CA', {
   timeZone: PH_TIME_ZONE,
@@ -814,6 +818,11 @@ async function applyUpdate(conn, options) {
 
 async function applyDelete(conn, options) {
   const { contract, event, ownerBranchId, now } = options;
+  if (!ALLOW_DELETES) {
+    throw new EventRejected(
+      'DELETE events are not supported in sync v1. Retire the record with a status change, or use the future reversal process.'
+    );
+  }
   if (contract.appendOnly) {
     throw new EventConflict('Posted financial records are append-only; a delete must be represented by a reversal event.');
   }

@@ -458,8 +458,14 @@ async function seedBranch(pool, code, name, actor, originBranchId = null) {  con
 
     const remittanceDelete = makeEvent(KAT, 'remittance', 'DELETE', remittanceId, {}, 1);
     const remittanceDeleteRun = await runPackage([remittanceDelete], KAT);
-    check('deleting a posted remittance becomes a conflict',
-      remittanceDeleteRun.result.conflicts === 1 && remittanceDeleteRun.result.applied === 0);
+    check('deleting a posted remittance is rejected in v1',
+      remittanceDeleteRun.result.rejected === 1 && remittanceDeleteRun.result.applied === 0);
+    const [remittanceAfterDelete] = await pool.execute(
+      'SELECT * FROM remittances WHERE sync_uuid = ?',
+      [remittanceId]
+    );
+    check('the refused delete leaves the posted remittance in place',
+      remittanceAfterDelete.length === 1 && remittanceAfterDelete[0].deleted_at == null);
 
     const crossBranchUpdate = makeEvent(MAN, 'member', 'UPDATE', memberId, {
       contact_no: '09999999999',
@@ -629,19 +635,19 @@ async function seedBranch(pool, code, name, actor, originBranchId = null) {  con
     check('the composite conflict is recorded for review',
       renewalConflicts.length === 1 && renewalConflicts[0].fieldName === '*');
 
-    console.log('\n[deletes and tombstones]');
+    console.log('\n[deletes are refused in v1]');
     const deleteMember = makeEvent(MAN, 'member', 'DELETE', memberId, {}, 5);
     const deleteRun = await runPackage([deleteMember], MAN);
-    check('the owning branch may tombstone a member',
-      deleteRun.result.applied === 1, deleteRun.result);
+    check('a DELETE event is rejected instead of tombstoned',
+      deleteRun.result.rejected === 1 && deleteRun.result.applied === 0, deleteRun.result);
     memberAfterUpdate = await loadMember(pool, memberId);
-    check('the member becomes a tombstone',
-      memberAfterUpdate.deleted_at != null &&
-      Number(memberAfterUpdate.record_version) === 6);
+    check('the member stays active after a refused delete',
+      memberAfterUpdate.deleted_at == null &&
+      Number(memberAfterUpdate.record_version) === 5);
     const repeatDelete = makeEvent(MAN, 'member', 'DELETE', memberId, {}, 6);
     const repeatDeleteRun = await runPackage([repeatDelete], MAN);
-    check('deleting an already deleted member is an idempotent no-op',
-      repeatDeleteRun.result.applied === 1 && repeatDeleteRun.result.conflicts === 0);
+    check('a repeated DELETE is refused again',
+      repeatDeleteRun.result.rejected === 1 && repeatDeleteRun.result.applied === 0);
 
     console.log('\n[mixed outcomes and concurrency]');
     const mixedMemberId = crypto.randomUUID();

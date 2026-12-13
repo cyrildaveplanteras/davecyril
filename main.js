@@ -16,6 +16,7 @@ const BusinessRules = require('./src/js/business-rules');
 const { runMigrations } = require('./src/js/pg-migrations');
 const { bootstrapSyncInstallation } = require('./src/js/sync-installation-bootstrap');
 const SyncWrite = require('./src/js/sync-write');
+const SyncDelete = require('./src/js/sync-delete');
 const syncNumbering = require('./src/js/sync-numbering');
 
 // Earliest possible breadcrumb: proves which build actually started (and that
@@ -312,6 +313,17 @@ function findPgBinary(name) {
     console.log(`[PG] using ${name} v${best.major} at ${best.full}`);
   }
   return best.full;
+}
+
+// The sync delete gate returns an operator-facing refusal, not a SQL failure.
+function syncDeleteFailure(error) {
+  if (!error || error.name !== 'SyncDeleteBlockedError') return null;
+  return {
+    success: false,
+    error: error.message,
+    code: error.code,
+    details: error.details || null,
+  };
 }
 
 function maskSqlError(error) {
@@ -1899,13 +1911,20 @@ ipcMain.handle('members:delete', async (event, { id }) => {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
-      const [mRows] = await conn.execute('SELECT af_no FROM members WHERE Id = ?', [id]);
+      const syncContext = await SyncDelete.getDeletionContext(conn);
+      const [mRows] = await conn.execute('SELECT af_no FROM members WHERE "Id" = ?', [id]);
       const afNo = mRows.length > 0 ? mRows[0].af_no : null;
       // Collect affected remittances BEFORE deleting details so totals can be recomputed
       const [affectedRemits] = await conn.execute(
-        'SELECT DISTINCT RemittanceId FROM remittance_details WHERE MemberId = ? OR (MemberId IS NULL AND AFNo = ?)',
+        'SELECT DISTINCT "RemittanceId" AS remittance_id FROM remittance_details WHERE "MemberId" = ? OR ("MemberId" IS NULL AND "AFNo" = ?)',
         [id, afNo || '']
       );
+      if (syncContext.schemaEnabled) {
+        // Sync gate: allow the cascade only while every event it removes or
+        // invalidates is still pending. Exported history is retired by status.
+        const deletion = await SyncDelete.collectMemberDeletionUuids(conn, { memberId: id, afNo });
+        await SyncDelete.prepareDeletion(conn, deletion);
+      }
       await conn.execute('DELETE FROM notifications WHERE member_id = ?', [id]);
       await conn.execute('DELETE FROM pending_remittances WHERE member_id = ?', [id]);
       await conn.execute('DELETE FROM membership_audit_log WHERE member_id = ?', [id]);
@@ -1924,7 +1943,7 @@ ipcMain.handle('members:delete', async (event, { id }) => {
       for (const remit of affectedRemits) {
         await conn.execute(
           'UPDATE remittances SET TotalDeposit = (SELECT COALESCE(SUM(NetDeposit), 0) FROM remittance_details WHERE RemittanceId = ?) WHERE Id = ?',
-          [remit.RemittanceId, remit.RemittanceId]
+          [remit.remittance_id, remit.remittance_id]
         );
       }
       await conn.commit();
@@ -1938,6 +1957,8 @@ ipcMain.handle('members:delete', async (event, { id }) => {
       conn.release();
     }
   } catch (error) {
+    const blocked = syncDeleteFailure(error);
+    if (blocked) return blocked;
     return { success: false, error: 'Failed to delete member. Ensure no active references exist.' };
   }
 });
@@ -2709,6 +2730,20 @@ ipcMain.handle('remittances:delete', async (event, { id }) => {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
+      const syncContext = await SyncDelete.getDeletionContext(conn);
+      if (syncContext.schemaEnabled) {
+        const [headerRows] = await conn.execute(
+          'SELECT sync_uuid FROM remittances WHERE "Id" = ?', [id]
+        );
+        const [detailRows] = await conn.execute(
+          'SELECT sync_uuid FROM remittance_details WHERE "RemittanceId" = ?', [id]
+        );
+        const cancellable = [
+          ...headerRows.map((row) => row.sync_uuid),
+          ...detailRows.map((row) => row.sync_uuid),
+        ].filter(Boolean);
+        await SyncDelete.prepareDeletion(conn, { cancellable });
+      }
       // Reverse commissions: mark as Reversed and log
       const [commissions] = await conn.execute(
         "SELECT ct.*, COALESCE(u.FullName, 'System') as EncoderName FROM commission_transactions ct LEFT JOIN users u ON ct.EncoderId = u.Id WHERE ct.RemittanceId = ? AND ct.Status = 'Completed'",
@@ -2759,6 +2794,8 @@ ipcMain.handle('remittances:delete', async (event, { id }) => {
       conn.release();
     }
   } catch (error) {
+    const blocked = syncDeleteFailure(error);
+    if (blocked) return blocked;
     return { success: false, error: maskSqlError(error) };
   }
 });
@@ -3082,11 +3119,30 @@ ipcMain.handle('coordinators:delete', async (event, { type, id }) => {
     const rejected = await rejectIfLocked(pool);
     if (rejected) return rejected;
     const table = type === 'barangay' ? 'barangay_coordinators' : 'sales_coordinators';
-    await pool.execute(`DELETE FROM ${table} WHERE Id = ?`, [id]);
-    await logDataChange(pool, type === 'barangay' ? 'barangay_coordinator' : 'sales_coordinator', id, 'delete', g.session.userId || null);
-    broadcastDataChanged();
-    return { success: true };
+    const entityType = type === 'barangay' ? 'barangay_coordinator' : 'sales_coordinator';
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const syncContext = await SyncDelete.getDeletionContext(conn);
+      if (syncContext.schemaEnabled) {
+        const [rows] = await conn.execute(`SELECT sync_uuid FROM ${table} WHERE "Id" = ?`, [id]);
+        const cancellable = rows.map((row) => row.sync_uuid).filter(Boolean);
+        await SyncDelete.prepareDeletion(conn, { cancellable });
+      }
+      await conn.execute(`DELETE FROM ${table} WHERE "Id" = ?`, [id]);
+      await conn.commit();
+      await logDataChange(conn, entityType, id, 'delete', g.session.userId || null);
+      broadcastDataChanged();
+      return { success: true };
+    } catch (txErr) {
+      await conn.rollback();
+      throw txErr;
+    } finally {
+      conn.release();
+    }
   } catch (error) {
+    const blocked = syncDeleteFailure(error);
+    if (blocked) return blocked;
     return { success: false, error: maskSqlError(error) };
   }
 });
@@ -5402,11 +5458,29 @@ ipcMain.handle('branches:delete', async (event, { id }) => {
     if (members[0].cnt > 0) {
       return { success: false, error: 'Cannot delete branch with members assigned. Reassign members first.' };
     }
-    await db.getPool().execute('DELETE FROM branches WHERE Id = ?', [id]);
-    await logDataChange(pool, 'branch', id, 'delete', g.session.userId || null);
-    broadcastDataChanged();
-    return { success: true };
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const syncContext = await SyncDelete.getDeletionContext(conn);
+      if (syncContext.schemaEnabled) {
+        const [rows] = await conn.execute('SELECT sync_uuid FROM branches WHERE "Id" = ?', [id]);
+        const cancellable = rows.map((row) => row.sync_uuid).filter(Boolean);
+        await SyncDelete.prepareDeletion(conn, { cancellable });
+      }
+      await conn.execute('DELETE FROM branches WHERE "Id" = ?', [id]);
+      await conn.commit();
+      await logDataChange(conn, 'branch', id, 'delete', g.session.userId || null);
+      broadcastDataChanged();
+      return { success: true };
+    } catch (txErr) {
+      await conn.rollback();
+      throw txErr;
+    } finally {
+      conn.release();
+    }
   } catch (error) {
+    const blocked = syncDeleteFailure(error);
+    if (blocked) return blocked;
     return { success: false, error: maskSqlError(error) };
   }
 });
@@ -5525,11 +5599,29 @@ ipcMain.handle('personnel:delete', async (event, { id }) => {
     const pool = db.getPool();
     const locked = await rejectIfLocked(pool);
     if (locked) return locked;
-    await pool.execute('DELETE FROM personnel WHERE Id = ?', [id]);
-    await logDataChange(pool, 'personnel', id, 'delete', g.session.userId || null);
-    broadcastDataChanged();
-    return { success: true };
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const syncContext = await SyncDelete.getDeletionContext(conn);
+      if (syncContext.schemaEnabled) {
+        const [rows] = await conn.execute('SELECT sync_uuid FROM personnel WHERE "Id" = ?', [id]);
+        const cancellable = rows.map((row) => row.sync_uuid).filter(Boolean);
+        await SyncDelete.prepareDeletion(conn, { cancellable });
+      }
+      await conn.execute('DELETE FROM personnel WHERE "Id" = ?', [id]);
+      await conn.commit();
+      await logDataChange(conn, 'personnel', id, 'delete', g.session.userId || null);
+      broadcastDataChanged();
+      return { success: true };
+    } catch (txErr) {
+      await conn.rollback();
+      throw txErr;
+    } finally {
+      conn.release();
+    }
   } catch (error) {
+    const blocked = syncDeleteFailure(error);
+    if (blocked) return blocked;
     return { success: false, error: maskSqlError(error) };
   }
 });
