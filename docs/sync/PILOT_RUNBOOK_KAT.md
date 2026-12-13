@@ -111,8 +111,11 @@ first pilot member). Do not create a remittance in the first rehearsal.
 
 ### KAT: create and export
 
-1. Create one test member through the normal UI. Confirm the new AF number uses
-   `GH-KAT-` and does not touch any existing AF number.
+1. Create one test member through the normal UI. In the District field select
+   `Katipunan Branch`, so the member is owned by branch `2`. The AF No. field
+   previews `GH-KAT-00001`; the save allocates the real number inside its
+   transaction. Confirm the stored AF number uses `GH-KAT-` and does not touch
+   any existing AF number.
 2. Confirm the outbox row exists and is `PENDING`:
 
    ```sql
