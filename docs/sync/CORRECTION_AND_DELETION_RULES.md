@@ -201,11 +201,14 @@ row that no longer exists locally.
 
 ## 7. Implementation plan after approval
 
-Status as of 2026-12-13: steps 1–4 are implemented and tested. The full
+Status as of 2026-12-13: steps 1–5 are implemented and tested. The full
 25-suite sweep passes. A read-only rehearsal against a restored production copy
 (3,320 members, 164 remittances) produced cancel/protect sets that exactly
 matched independent SQL, with no business rows changed. Insert wiring in step 5
-has not started.
+is implemented and was rehearsed on a restored production copy (HDA, death-case
+aggregate, renewal ledger, and member snapshot; all rolled back). A six-event
+pilot package was also applied end to end between two disposable databases with
+the acknowledgment closing every outbox row.
 
 1. Add the outbox cancellation helper with unit and database tests. No business
    path calls it yet.

@@ -158,6 +158,21 @@ async function openDatabase(name) {
   return pool;
 }
 
+async function withTransaction(pool, fn) {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const result = await fn(conn);
+    await conn.commit();
+    return result;
+  } catch (error) {
+    await conn.rollback();
+    throw error;
+  } finally {
+    conn.release();
+  }
+}
+
 async function prepareDatabase(name, installationId, branchId) {
   const pool = await openDatabase(name);
   await resetDisposableData(pool);
@@ -207,21 +222,25 @@ async function prepareDatabase(name, installationId, branchId) {
     console.log('\n[branch outbox]');
     const afNo = 'GH-KAT-00001';
     let memberUuid;
+    let memberId;
+    let memberEventId;
     const conn = await poolA.getConnection();
     try {
       await conn.beginTransaction();
       const [result] = await conn.execute(
-        `INSERT INTO members (af_no, registration_date, full_name, branch_id, member_status)
-         VALUES (?, '2026-12-01', 'Katipunan Rehearsal Member', 2, 'Active')`,
+        `INSERT INTO members (af_no, registration_date, renewal_date, full_name, branch_id, member_status)
+         VALUES (?, '2026-01-05', '2026-12-05', 'Katipunan Rehearsal Member', 2, 'Active')`,
         [afNo]
       );
+      memberId = Number(result.insertId);
       const recorded = await syncWrite.recordEntityWrite(conn, {
         entityType: 'member',
-        localId: Number(result.insertId),
+        localId: memberId,
         operation: 'INSERT',
         actorUserId: 1,
       });
       memberUuid = recorded.syncUuid;
+      memberEventId = recorded.eventId;
       await conn.commit();
     } catch (error) {
       await conn.rollback();
@@ -231,10 +250,127 @@ async function prepareDatabase(name, installationId, branchId) {
     }
     check('the branch member gets a sync UUID', /^[0-9a-f-]{36}$/i.test(memberUuid));
     const [outboxBefore] = await poolA.execute(
-      'SELECT status FROM sync_outbox WHERE entity_sync_uuid = ?',
+      'SELECT status FROM sync_outbox WHERE entity_sync_uuid = ? ORDER BY id',
       [memberUuid]
     );
-    check('the branch outbox row starts PENDING', outboxBefore[0].status === 'PENDING');
+    check('the branch outbox row starts PENDING',
+      outboxBefore.length === 1 && outboxBefore[0].status === 'PENDING');
+
+    console.log('\n[branch pilot data: completed remittance, renewal, HDA, death case]');
+    const pilot = await withTransaction(poolA, async (tx) => {
+      const [remittance] = await tx.execute(
+        `INSERT INTO remittances
+           ("RemittanceNo","DateDeposit","TotalDeposit","BranchId","PreparedBy","Status")
+         VALUES (?,?,?,?,?,?)`,
+        ['REM-KAT-202612-0001', '2026-12-10', 450, 2, 'KAT Pilot Encoder', 'Completed']
+      );
+      const remittanceId = Number(remittance.insertId);
+      const [detail] = await tx.execute(
+        `INSERT INTO remittance_details
+           ("RemittanceId","MemberId","AFNo","MemberName","SalesCoordinator",
+            "MF","MSC","HDA","Savings","Total","COM","NetDeposit")
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [remittanceId, memberId, afNo, 'Katipunan Rehearsal Member', '', 250, 100, 100, 0, 450, 0, 450]
+      );
+      const detailId = Number(detail.insertId);
+      await tx.execute(
+        `INSERT INTO commission_transactions
+           ("SalesCoordinatorId","MemberId","RemittanceId","RemittanceDetailId","MSCAmount",
+            "CommissionRate","CommissionAmount","NetMSCAmount","TransactionDate","Status","MSCDepositCount")
+         VALUES (NULL,?,?,?,?,5.00,?,?,?,?,?)`,
+        [memberId, remittanceId, detailId, 100, 5, 95, '2026-12-10', 'Completed', 1]
+      );
+      const [renewal] = await tx.execute(
+        `INSERT INTO member_renewals (member_id, remittance_id, remittance_detail_id, mf, renewed_at)
+         VALUES (?,?,?,?,?)`,
+        [memberId, remittanceId, detailId, 250, '2026-12-10']
+      );
+      await tx.execute(
+        `UPDATE members
+            SET renewal_date = '2027-12-10', last_renewed_date = '2026-12-10',
+                membership_fee = 250, mf_locked = TRUE, mf_locked_amount = 250,
+                mf_locked_at = '2026-12-10', honorary_years_completed = 1
+          WHERE "Id" = ?`,
+        [memberId]
+      );
+      const [hda] = await tx.execute(
+        'INSERT INTO hda_deductions ("MemberId","Amount","Reason") VALUES (?,?,?)',
+        [memberId, 25, 'KAT pilot HDA deduction']
+      );
+      const [death] = await tx.execute(
+        `INSERT INTO death_cases
+           ("MemberId","DeceasedName","DateOfDeath","CauseOfDeath","TotalMembersAffected","TotalDeduction")
+         VALUES (?,?,?,?,?,?)`,
+        [memberId, 'KAT Pilot Death Case', '2026-12-10', 'Individual Deduction', 1, 5]
+      );
+      const deathCaseId = Number(death.insertId);
+      await tx.execute(
+        'INSERT INTO damayan_deductions ("DeathCaseId","MemberId","Amount") VALUES (?,?,?)',
+        [deathCaseId, memberId, 5]
+      );
+
+      // Mirror the desktop save order: the remittance aggregate first, then the
+      // renewal ledger row, then the member snapshot that carries the final
+      // renewal state. HDA and the death-case aggregate follow in the same save.
+      const remittanceEvent = await syncWrite.recordRemittanceWrite(tx, {
+        localId: remittanceId,
+        operation: 'INSERT',
+        actorUserId: 1,
+      });
+      const renewalEvent = await syncWrite.recordEntityWrite(tx, {
+        entityType: 'member_renewal',
+        localId: Number(renewal.insertId),
+        operation: 'INSERT',
+        actorUserId: 1,
+      });
+      const memberUpdateEvent = await syncWrite.recordEntityWrite(tx, {
+        entityType: 'member',
+        localId: memberId,
+        operation: 'UPDATE',
+        actorUserId: 1,
+      });
+      const hdaEvent = await syncWrite.recordEntityWrite(tx, {
+        entityType: 'hda_deduction',
+        localId: Number(hda.insertId),
+        operation: 'INSERT',
+        actorUserId: 1,
+      });
+      const deathEvent = await syncWrite.recordEntityWrite(tx, {
+        entityType: 'death_case',
+        localId: deathCaseId,
+        operation: 'INSERT',
+        actorUserId: 1,
+      });
+
+      return {
+        remittanceId,
+        remittanceUuid: remittanceEvent.syncUuid,
+        renewalUuid: renewalEvent.syncUuid,
+        hdaUuid: hdaEvent.syncUuid,
+        deathUuid: deathEvent.syncUuid,
+        eventIds: [
+          memberEventId,
+          remittanceEvent.eventId,
+          renewalEvent.eventId,
+          memberUpdateEvent.eventId,
+          hdaEvent.eventId,
+          deathEvent.eventId,
+        ],
+      };
+    });
+    check('the pilot save records six outbox events', pilot.eventIds.length === 6);
+    const [pendingRows] = await poolA.execute(
+      "SELECT entity_type, status FROM sync_outbox WHERE status = 'PENDING' ORDER BY id"
+    );
+    check('the package will carry every pilot entity in save order',
+      pendingRows.map((row) => row.entity_type).join(',') ===
+      ['member', 'remittance', 'member_renewal', 'member', 'hda_deduction', 'death_case'].join(','));
+    const [renewalRow] = await poolA.execute(
+      "SELECT payload FROM sync_outbox WHERE entity_type = 'member_renewal' ORDER BY id DESC LIMIT 1"
+    );
+    check('the renewal ledger has no unstamped aggregate-child reference',
+      renewalRow[0].payload.remittance_detail_uuid == null &&
+      renewalRow[0].payload.remittance_uuid === pilot.remittanceUuid);
 
     console.log('\n[package creation]');
     await rejects('unknown outbound options are rejected', () => outbound.createOutboundPackage(poolA, {
@@ -258,11 +394,10 @@ async function prepareDatabase(name, installationId, branchId) {
       }));
     check('the failed write was attempted once', failedWriteAttempts === 1);
     const [afterFailedWrite] = await poolA.execute(
-      'SELECT status FROM sync_outbox WHERE entity_sync_uuid = ?',
-      [memberUuid]
+      "SELECT status FROM sync_outbox WHERE status = 'PENDING'"
     );
-    check('the outbox row stays PENDING after a failed write',
-      afterFailedWrite[0].status === 'PENDING');
+    check('every outbox row stays PENDING after a failed write',
+      afterFailedWrite.length === 6);
     const [packagesAfterFailure] = await poolA.execute(
       'SELECT COUNT(*) AS cnt FROM sync_packages'
     );
@@ -282,7 +417,7 @@ async function prepareDatabase(name, installationId, branchId) {
     check('the envelope is written inside the transaction',
       writtenEnvelope != null && writtenEnvelope.equals(built.envelope));
     check('a package is created', built.ok === true && /^[0-9a-f-]{36}$/i.test(built.packageId));
-    check('the package carries the single pending event', built.eventCount === 1);
+    check('the package carries every pending pilot event', built.eventCount === 6);
     check('the envelope is a ghsync container',
       Buffer.isBuffer(built.envelope) && built.envelope.subarray(0, 6).toString('utf8') === 'GHSYNC');
     check('the manifest targets the owner installation',
@@ -296,13 +431,11 @@ async function prepareDatabase(name, installationId, branchId) {
     check('the package digest is returned',
       /^[0-9a-f]{64}$/.test(built.fileSha256));
     const [outboxPacked] = await poolA.execute(
-      'SELECT status, package_id, attempts FROM sync_outbox WHERE entity_sync_uuid = ?',
-      [memberUuid]
+      "SELECT status, package_id, attempts FROM sync_outbox WHERE status = 'PACKAGED'"
     );
-    check('the outbox row is marked PACKAGED and linked',
-      outboxPacked[0].status === 'PACKAGED' &&
-      outboxPacked[0].package_id === built.packageId &&
-      Number(outboxPacked[0].attempts) === 1);
+    check('every outbox row is marked PACKAGED and linked',
+      outboxPacked.length === 6 &&
+      outboxPacked.every((row) => row.package_id === built.packageId && Number(row.attempts) === 1));
     const [packageRow] = await poolA.execute(
       'SELECT direction, status, from_installation_id, to_installation_id, record_count FROM sync_packages WHERE package_id = ?',
       [built.packageId]
@@ -312,7 +445,7 @@ async function prepareDatabase(name, installationId, branchId) {
     check('the outbound package records sender and recipient',
       String(packageRow[0].from_installation_id).toLowerCase() === identityA.installationId &&
       String(packageRow[0].to_installation_id).toLowerCase() === identityB.installationId &&
-      Number(packageRow[0].record_count) === 1);
+      Number(packageRow[0].record_count) === 6);
 
     const empty = await outbound.createOutboundPackage(poolA, {
       identity: identityA,
@@ -330,10 +463,9 @@ async function prepareDatabase(name, installationId, branchId) {
     });
     check('the package is marked SENT', sent.status === 'SENT' && sent.packageId === built.packageId);
     const [outboxSent] = await poolA.execute(
-      'SELECT status FROM sync_outbox WHERE entity_sync_uuid = ?',
-      [memberUuid]
+      "SELECT status FROM sync_outbox WHERE status = 'SENT'"
     );
-    check('the outbox row follows the package to SENT', outboxSent[0].status === 'SENT');
+    check('every outbox row follows the package to SENT', outboxSent.length === 6);
     await rejects('a different file cannot reuse the package id', () => outbound.markPackageSent(poolA, {
       packageId: built.packageId,
       envelope: Buffer.from('different envelope'),
@@ -366,7 +498,7 @@ async function prepareDatabase(name, installationId, branchId) {
       unwrapped.manifest.packageId === packageId);
     check('the envelope sender matches the manifest key id',
       unwrapped.header.sender.keyId === publicIdentityA.keys.find((key) => key.purpose === 'SIGNING').keyId);
-    check('the unwrapped package carries one event', unwrapped.events.length === 1);
+    check('the unwrapped package carries every pilot event', unwrapped.events.length === 6);
     await rejects('another installation cannot unwrap the package', () => envelope.unwrapInnerPackage(envelopeCopy, {
       recipientPrivateKey: identityA.keys.encryption.privateKey,
     }));
@@ -395,17 +527,23 @@ async function prepareDatabase(name, installationId, branchId) {
       file: { fileName: 'kat-20261212-0001.ghsync', fileSha256: packageSha },
       now: '2026-12-12T01:11:00.000Z',
     });
-    check('the package is staged for review', staged.ok === true && staged.received === 1);
+    check('the package is staged for review',
+      staged.ok === true && staged.received === 6);
 
     const applied = await applyPackage(poolB, {
       packageId,
       ownerBranchId: 1,
       now: '2026-12-12 09:12:00',
     });
-    check('the package applies exactly one event',
-      applied.packageStatus === 'IMPORTED' && applied.applied === 1, applied);
+    check('the package applies every pilot event',
+      applied.packageStatus === 'IMPORTED' &&
+      applied.applied === 6 &&
+      applied.conflicts === 0 &&
+      applied.rejected === 0, applied);
+    check('every applied event reports APPLIED',
+      applied.events.length === 6 && applied.events.every((event) => event.status === 'APPLIED'));
     const [importedMember] = await poolB.execute(
-      'SELECT af_no, full_name, branch_id, member_status, origin_installation_id FROM members WHERE sync_uuid = ?',
+      'SELECT "Id", af_no, full_name, branch_id, member_status, origin_installation_id FROM members WHERE sync_uuid = ?',
       [memberUuid]
     );
     check('the member is recreated on the owner', importedMember.length === 1);
@@ -413,6 +551,78 @@ async function prepareDatabase(name, installationId, branchId) {
       importedMember[0].af_no === afNo && Number(importedMember[0].branch_id) === 2);
     check('the member attributes its origin to the branch installation',
       String(importedMember[0].origin_installation_id).toLowerCase() === identityA.installationId);
+
+    const [importedRemittance] = await poolB.execute(
+      'SELECT "Id", "RemittanceNo", "Status", "BranchId" FROM remittances WHERE sync_uuid = ?',
+      [pilot.remittanceUuid]
+    );
+    check('the completed remittance aggregate is recreated on the owner',
+      importedRemittance.length === 1 &&
+      importedRemittance[0].RemittanceNo === 'REM-KAT-202612-0001' &&
+      importedRemittance[0].Status === 'Completed' &&
+      Number(importedRemittance[0].BranchId) === 2);
+    const [importedDetails] = await poolB.execute(
+      'SELECT * FROM remittance_details WHERE "RemittanceId" = ?',
+      [importedRemittance[0].Id]
+    );
+    check('the aggregate detail resolves the branch member',
+      importedDetails.length === 1 &&
+      Number(importedDetails[0].MemberId) === Number(importedMember[0].Id) &&
+      Number(importedDetails[0].MF) === 250 &&
+      Number(importedDetails[0].HDA) === 100);
+    const [importedCommissions] = await poolB.execute(
+      'SELECT * FROM commission_transactions WHERE "RemittanceId" = ?',
+      [importedRemittance[0].Id]
+    );
+    check('the nested commission is recreated and points at the local detail',
+      importedCommissions.length === 1 &&
+      Number(importedCommissions[0].RemittanceDetailId) === Number(importedDetails[0].Id) &&
+      Number(importedCommissions[0].CommissionAmount) === 5);
+    const [importedRenewal] = await poolB.execute(
+      'SELECT * FROM member_renewals WHERE sync_uuid = ?',
+      [pilot.renewalUuid]
+    );
+    check('the renewal ledger resolves the local member and remittance',
+      importedRenewal.length === 1 &&
+      Number(importedRenewal[0].member_id) === Number(importedMember[0].Id) &&
+      Number(importedRenewal[0].remittance_id) === Number(importedRemittance[0].Id) &&
+      Number(importedRenewal[0].mf) === 250 &&
+      importedRenewal[0].remittance_detail_id == null);
+    const [updatedMember] = await poolB.execute(
+      `SELECT renewal_date, mf_locked, mf_locked_amount, honorary_years_completed
+         FROM members WHERE sync_uuid = ?`,
+      [memberUuid]
+    );
+    check('the member snapshot carries the renewal lock and honorary year',
+      updatedMember.length === 1 &&
+      updatedMember[0].renewal_date != null &&
+      updatedMember[0].mf_locked === true &&
+      Number(updatedMember[0].mf_locked_amount) === 250 &&
+      Number(updatedMember[0].honorary_years_completed) === 1);
+    const [importedHda] = await poolB.execute(
+      'SELECT * FROM hda_deductions WHERE sync_uuid = ?',
+      [pilot.hdaUuid]
+    );
+    check('the HDA deduction resolves the branch member',
+      importedHda.length === 1 &&
+      Number(importedHda[0].MemberId) === Number(importedMember[0].Id) &&
+      Number(importedHda[0].Amount) === 25);
+    const [importedDeath] = await poolB.execute(
+      'SELECT * FROM death_cases WHERE sync_uuid = ?',
+      [pilot.deathUuid]
+    );
+    check('the death-case aggregate is recreated',
+      importedDeath.length === 1 &&
+      Number(importedDeath[0].MemberId) === Number(importedMember[0].Id));
+    const [importedDamayan] = await poolB.execute(
+      'SELECT * FROM damayan_deductions WHERE "DeathCaseId" = ?',
+      [importedDeath[0].Id]
+    );
+    check('the death-case child resolves the member and gets a fresh UUID',
+      importedDamayan.length === 1 &&
+      Number(importedDamayan[0].MemberId) === Number(importedMember[0].Id) &&
+      importedDamayan[0].sync_uuid != null &&
+      String(importedDamayan[0].sync_uuid).toLowerCase() !== pilot.deathUuid);
     check('the owner applier writes no outbox row',
       (await poolB.execute('SELECT COUNT(*) AS cnt FROM sync_outbox'))[0][0].cnt === 0);
 
@@ -422,10 +632,10 @@ async function prepareDatabase(name, installationId, branchId) {
       receivingBranchId: 1,
     });
     check('the owner acknowledges the package', ack.ok === true && ack.status === 'APPLIED');
-    check('the acknowledgment names the imported event',
+    check('the acknowledgment names every imported event',
       ack.acknowledgment.originalPackageId === packageId &&
-      ack.acknowledgment.results.length === 1 &&
-      ack.acknowledgment.results[0].status === 'IMPORTED');
+      ack.acknowledgment.results.length === 6 &&
+      ack.acknowledgment.results.every((result) => result.status === 'IMPORTED'));
     const [ackedPackage] = await poolB.execute(
       'SELECT status, ack_event_id FROM sync_packages WHERE package_id = ?',
       [packageId]
@@ -552,7 +762,7 @@ async function prepareDatabase(name, installationId, branchId) {
       importedAck.packageId === packageId &&
       importedAck.alreadyImported === false &&
       importedAck.status === 'APPLIED' &&
-      importedAck.counts.applied === 1, importedAck);
+      importedAck.counts.applied === 6, importedAck);
     const [originalRow] = await poolA.execute(
       'SELECT status, ack_event_id FROM sync_packages WHERE package_id = ?',
       [packageId]
@@ -561,10 +771,9 @@ async function prepareDatabase(name, installationId, branchId) {
       originalRow[0].status === 'ACKED' &&
       originalRow[0].ack_event_id === acknowledgmentId);
     const [outboxAcked] = await poolA.execute(
-      'SELECT status FROM sync_outbox WHERE entity_sync_uuid = ?',
-      [memberUuid]
+      "SELECT status FROM sync_outbox WHERE status = 'ACKED'"
     );
-    check('the branch outbox row becomes ACKED', outboxAcked[0].status === 'ACKED');
+    check('every branch outbox row becomes ACKED', outboxAcked.length === 6);
     const [ackSummary] = await poolA.execute(
       `SELECT package_id, installation_id, status, applied_count
          FROM sync_acknowledgments WHERE ack_id = ?`,
@@ -575,7 +784,7 @@ async function prepareDatabase(name, installationId, branchId) {
       String(ackSummary[0].package_id).toLowerCase() === packageId &&
       String(ackSummary[0].installation_id).toLowerCase() === identityB.installationId &&
       ackSummary[0].status === 'APPLIED' &&
-      Number(ackSummary[0].applied_count) === 1);
+      Number(ackSummary[0].applied_count) === 6);
     const [ackInboundRow] = await poolA.execute(
       'SELECT status FROM sync_packages WHERE package_id = ?',
       [ackPackageId]
