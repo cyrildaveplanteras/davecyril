@@ -14,6 +14,8 @@ have been reviewed by a qualified reviewer.
   never changed by this runbook.
 - Historical AF and remittance numbers are never renumbered.
 - Test rows are new and clearly named. Do not edit or delete existing rows.
+- Do not change a test member's AF No or Sales Coordinator after its member
+  event has been exported. Those edits rewrite append-only history in v1.
 - Keep both pre-pilot backups until the pilot is signed off.
 - Rehearse every step on disposable copies before touching production data.
 
@@ -211,6 +213,11 @@ The pilot passes only when all of these are true:
   branch ownership;
 - the package digest and signature verify on both sides;
 - the owner applies the event once and records no conflicts;
+- an HDA deduction and a single-member death case created on KAT apply to the
+  owner once, resolve the KAT test member, and carry every damayan child;
+- a qualifying renewal on a posted owner remittance emits the remittance
+  aggregate, one ledger row, and one member snapshot in that order, and the
+  owner applies all three without a missing-reference rejection;
 - the acknowledgment returns and closes the package and outbox rows;
 - replaying the package or acknowledgment changes nothing;
 - existing MO members, remittances, totals, numbers, users, roles, and settings
