@@ -33,6 +33,7 @@ function read(rel) {
 
 const outbound = require('../src/js/sync-outbound');
 const installation = require('../src/js/sync-installation');
+const installationMode = require('../src/js/installation-mode');
 const envelope = require('../src/js/sync-envelope');
 
 console.log('\n[static checks]');
@@ -75,6 +76,20 @@ check('the event carries no dependencies by default', Array.isArray(mapped.depen
 check('the event keeps the business payload', mapped.payload.af_no === 'GH-KAT-00001');
 check('the key registry exposes JWK conversion',
   typeof require('../src/js/sync-key-registry').jwkFromStoredKey === 'function');
+check('the outbound module routes branch packages by affected member',
+  read('src/js/sync-outbound.js').includes('resolveEventRoute'));
+check('renewal rules use the installation mode',
+  read('main.js').includes('InstallationMode.loadInstallationMode') &&
+  read('main.js').includes('BusinessRules.renewalCutoffId'));
+check('batch deduction handlers scope to the installation branch',
+  read('main.js').includes('mode.completeProfile ? mode.branchId : null'));
+check('only the MO branch code selects Main Office legacy rules',
+  installationMode.isMainOfficeBranchCode('MO') &&
+  !installationMode.isMainOfficeBranchCode('KAT') &&
+  !installationMode.isMainOfficeBranchCode(''));
+check('branch codes normalize before comparison',
+  installationMode.isMainOfficeBranchCode(' mo ') &&
+  installationMode.normalizeBranchCode('kat') === 'KAT');
 
 if (!process.argv.includes('--db')) {
   console.log('\n(database checks skipped; pass --db to run them)');
@@ -814,6 +829,178 @@ async function prepareDatabase(name, installationId, branchId) {
         acknowledgment: ackUnwrapped.acknowledgment,
         receiver: { installationId: identityA.installationId, branchId: 1 },
       }));
+
+    console.log('\n[owner -> branch routing]');
+    // The owner pool was closed after the inbound import; reopen it. The branch
+    // pool still holds the imported member and stays the receiver.
+    db.resetPool();
+    poolB = await openDatabase(testB);
+
+    const ownerMode = await installationMode.loadInstallationMode(poolB);
+    check('the owner profile keeps Main Office legacy rules',
+      ownerMode.completeProfile && ownerMode.isMainOffice && ownerMode.branchCode === 'MO');
+
+    const routing = await withTransaction(poolB, async (tx) => {
+      // Event that belongs to the owner's own branch: it must not travel.
+      const [moMember] = await tx.execute(
+        `INSERT INTO members (af_no, registration_date, full_name, branch_id, member_status)
+         VALUES ('GH-MO-ROUTE-01', '2026-01-02', 'Owner Only Routing Member', 1, 'Active')`
+      );
+      const moEvent = await syncWrite.recordEntityWrite(tx, {
+        entityType: 'member',
+        localId: Number(moMember.insertId),
+        operation: 'INSERT',
+        actorUserId: 1,
+      });
+
+      // Event that belongs to the branch, created by the owner.
+      await tx.execute(
+        "UPDATE members SET full_name = 'Katipunan Rehearsal Member (routed)' WHERE sync_uuid = ?",
+        [memberUuid]
+      );
+      const katUpdate = await syncWrite.recordEntityWrite(tx, {
+        entityType: 'member',
+        localId: Number(importedMember[0].Id),
+        operation: 'UPDATE',
+        actorUserId: 1,
+      });
+
+      // Owner-branch remittance header carrying a KAT member. The aggregate is
+      // still routable to the branch because its affected member is KAT's.
+      const [ownerRemittance] = await tx.execute(
+        `INSERT INTO remittances
+           ("RemittanceNo","DateDeposit","TotalDeposit","BranchId","PreparedBy","Status")
+         VALUES (?,?,?,?,?,?)`,
+        ['REM-MO-ROUTE-01', '2026-12-11', 250, 1, 'Owner Routing', 'Completed']
+      );
+      const [ownerDetail] = await tx.execute(
+        `INSERT INTO remittance_details
+           ("RemittanceId","MemberId","AFNo","MemberName","SalesCoordinator",
+            "MF","MSC","HDA","Savings","Total","COM","NetDeposit")
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [ownerRemittance.insertId, importedMember[0].Id, afNo,
+          'Katipunan Rehearsal Member', '', 250, 0, 0, 0, 250, 0, 250]
+      );
+      const [ownerRenewal] = await tx.execute(
+        `INSERT INTO member_renewals (member_id, remittance_id, remittance_detail_id, mf, renewed_at)
+         VALUES (?,?,?,?,?)`,
+        [importedMember[0].Id, ownerRemittance.insertId, ownerDetail.insertId, 250, '2026-12-11']
+      );
+      const ownerRemittanceEvent = await syncWrite.recordRemittanceWrite(tx, {
+        localId: Number(ownerRemittance.insertId),
+        operation: 'INSERT',
+        actorUserId: 1,
+      });
+      const ownerRenewalEvent = await syncWrite.recordEntityWrite(tx, {
+        entityType: 'member_renewal',
+        localId: Number(ownerRenewal.insertId),
+        operation: 'INSERT',
+        actorUserId: 1,
+      });
+
+      return {
+        moEventId: moEvent.eventId,
+        katUpdateId: katUpdate.eventId,
+        remittanceEventId: ownerRemittanceEvent.eventId,
+        renewalEventId: ownerRenewalEvent.eventId,
+      };
+    });
+
+    const ownerRecipient = outbound.recipientFromPublicIdentity(
+      installation.exportPublicIdentity(identityA)
+    );
+    let ownerEnvelope = null;
+    const ownerBuilt = await outbound.createOutboundPackage(poolB, {
+      identity: identityB,
+      recipient: ownerRecipient,
+      limit: 10,
+      now: '2026-12-13T03:00:00.000Z',
+      writeEnvelope: ({ envelope: bytes }) => { ownerEnvelope = Buffer.from(bytes); },
+    });
+    check('the owner packages only events owned by the branch',
+      ownerBuilt.ok === true && ownerBuilt.eventCount === 3, ownerBuilt);
+    check('the owner reports the skipped own-branch event',
+      ownerBuilt.skippedCount === 1);
+
+    const [moPending] = await poolB.execute(
+      'SELECT status FROM sync_outbox WHERE event_id = ?',
+      [routing.moEventId]
+    );
+    check('the own-branch event stays PENDING for the owner', moPending[0].status === 'PENDING');
+    const [branchRows] = await poolB.execute(
+      `SELECT entity_type, status FROM sync_outbox WHERE event_id IN (?,?,?) ORDER BY id`,
+      [routing.katUpdateId, routing.remittanceEventId, routing.renewalEventId]
+    );
+    check('the branch events are packaged in save order',
+      branchRows.map((row) => row.entity_type).join(',') ===
+      'member,remittance,member_renewal' &&
+      branchRows.every((row) => row.status === 'PACKAGED'));
+
+    const ownerInner = envelope.unwrapInnerPackage(ownerEnvelope, {
+      recipientPrivateKey: identityA.keys.encryption.privateKey,
+    });
+    check('the owner package excludes the foreign member event',
+      ownerInner.events.length === 3 &&
+      !ownerInner.events.some((event) => event.eventId === routing.moEventId));
+
+    // Close the owner pool before reopening the branch (one shared global pool).
+    db.resetPool();
+    poolB = null;
+    poolA = await openDatabase(testA);
+
+    const branchMode = await installationMode.loadInstallationMode(poolA);
+    check('the branch profile drops the Main Office cutoff',
+      branchMode.completeProfile && !branchMode.isMainOffice && branchMode.branchCode === 'KAT');
+
+    const branchRegistry = await dbRegistry.loadRegistry(poolA, { status: 'ACTIVE' });
+    const ownerPlan = planImport({
+      header: ownerInner.header,
+      manifest: ownerInner.manifest,
+      events: ownerInner.events,
+      registry: branchRegistry,
+      receiver: { role: 'BRANCH', installationId: identityA.installationId, branchId: 2 },
+    });
+    check('the branch plans the owner package', ownerPlan.ok === true, ownerPlan);
+
+    const ownerSha = crypto.createHash('sha256').update(ownerEnvelope).digest('hex');
+    const ownerStaged = await staging.stageInboundPackage(poolA, {
+      manifest: ownerInner.manifest,
+      plan: ownerPlan,
+      receiver: { installationId: identityA.installationId, branchId: 2 },
+      file: { fileName: 'mo-20261213-0001.ghsync', fileSha256: ownerSha },
+      now: '2026-12-13T03:05:00.000Z',
+    });
+    check('the branch stages the owner package',
+      ownerStaged.ok === true && ownerStaged.received === 3);
+
+    const ownerApplied = await applyPackage(poolA, {
+      packageId: ownerInner.manifest.packageId,
+      ownerBranchId: 1,
+      now: '2026-12-13 11:06:00',
+    });
+    check('the branch applies the owner package without conflicts',
+      ownerApplied.packageStatus === 'IMPORTED' &&
+      ownerApplied.applied === 3 &&
+      ownerApplied.conflicts === 0 &&
+      ownerApplied.rejected === 0, ownerApplied);
+
+    const [ownerRemittanceOnBranch] = await poolA.execute(
+      'SELECT "Id", "RemittanceNo", "BranchId" FROM remittances WHERE "RemittanceNo" = ?',
+      ['REM-MO-ROUTE-01']
+    );
+    check('the owner-recorded remittance reaches the branch',
+      ownerRemittanceOnBranch.length === 1 &&
+      Number(ownerRemittanceOnBranch[0].BranchId) === 1);
+    const [ownerRenewalOnBranch] = await poolA.execute(
+      `SELECT mr.mf
+         FROM member_renewals mr
+         JOIN members m ON m."Id" = mr.member_id
+         JOIN remittances r ON r."Id" = mr.remittance_id
+        WHERE m.sync_uuid = ? AND r."RemittanceNo" = ?`,
+      [memberUuid, 'REM-MO-ROUTE-01']
+    );
+    check('the owner renewal reaches the branch and resolves the local member',
+      ownerRenewalOnBranch.length === 1 && Number(ownerRenewalOnBranch[0].mf) === 250);
   } finally {
     try {
       if (poolA) await resetDisposableData(poolA);

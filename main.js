@@ -18,6 +18,7 @@ const { bootstrapSyncInstallation } = require('./src/js/sync-installation-bootst
 const SyncWrite = require('./src/js/sync-write');
 const SyncDelete = require('./src/js/sync-delete');
 const syncNumbering = require('./src/js/sync-numbering');
+const InstallationMode = require('./src/js/installation-mode');
 
 // Earliest possible breadcrumb: proves which build actually started (and that
 // Electron reached our code at all). Written before app.whenReady(), so even a
@@ -2569,6 +2570,9 @@ ipcMain.handle('remittances:save', async (event, { remittance, details }) => {
       await conn.beginTransaction();
       const status = remittance.Status || 'Draft';
       const statusCompleted = status === 'Completed';
+      // One installation-mode read per save: branch renewals use a 0 ledger
+      // cutoff, while the Main Office keeps the legacy ids 1-10 exclusion.
+      const saveMode = await InstallationMode.loadInstallationMode(conn);
       // Members that already had renewal/commission applied in a prior save of this remittance.
       // Only preload when the stored remittance was already Completed — a re-saved Draft (or
       // Draft->Completed) must not skip renewal, since no renewal was applied while it was a Draft.
@@ -2667,7 +2671,7 @@ if (remittance.Id) {
               remittanceDetailId: detailId,
               mf,
               dateDeposit: remittance.DateDeposit || fmtLocal()
-            });
+            }, { isMainOffice: saveMode.isMainOffice });
             if (renewalResult) renewalResults.push(renewalResult);
           }
         }
@@ -3310,18 +3314,42 @@ ipcMain.handle('deathcases:process', async (event, { memberId, deceasedName, dat
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
-      const [activeRows] = await conn.execute("SELECT COUNT(*) as cnt FROM members WHERE member_status='Active'");
+      // Batch deductions belong to the installation's own branch. A legacy or
+      // unconfigured database has no complete profile and keeps the original
+      // all-active behavior.
+      const mode = await InstallationMode.loadInstallationMode(conn);
+      const scopeBranchId = mode.completeProfile ? mode.branchId : null;
+      const scopeSql = scopeBranchId == null ? '' : ' AND branch_id = ?';
+      const scopeParams = scopeBranchId == null ? [] : [scopeBranchId];
+      const [activeRows] = await conn.execute(
+        "SELECT COUNT(*) as cnt FROM members WHERE member_status='Active'" + scopeSql,
+        scopeParams
+      );
       const totalMembers = activeRows[0].cnt;
       const amountPerMember = 5;
       const totalDeduction = totalMembers * amountPerMember;
       // Calculate death benefit based on registration date
-      const [memberRow] = await conn.execute('SELECT registration_date, membership_status FROM members WHERE Id = ?', [memberId]);
+      const [memberRow] = await conn.execute(
+        'SELECT registration_date, membership_status, branch_id FROM members WHERE Id = ?',
+        [memberId]
+      );
+      if (scopeBranchId != null &&
+          (memberRow.length === 0 || Number(memberRow[0].branch_id) !== scopeBranchId)) {
+        await conn.rollback();
+        return {
+          success: false,
+          error: 'This member belongs to another branch. Record the death case in the branch that owns the member.',
+        };
+      }
       const benefitAmount = memberRow.length > 0
         ? calculateDeathBenefit(memberRow[0].registration_date, dateOfDeath, memberRow[0].membership_status)
         : 0;
       const [dcResult] = await conn.execute(`INSERT INTO death_cases (MemberId,DeceasedName,DateOfDeath,CauseOfDeath,Beneficiary,TotalMembersAffected,TotalDeduction,BenefitAmount,ProcessedBy)
         VALUES (?,?,?,?,?,?,?,?,?)`, [memberId, deceasedName || '', dateOfDeath || null, causeOfDeath || null, beneficiary || '', totalMembers, totalDeduction, benefitAmount, processedBy]);
-      await conn.execute('INSERT INTO damayan_deductions (DeathCaseId,MemberId,Amount) SELECT ?, Id, ? FROM members WHERE member_status = ?', [dcResult.insertId, amountPerMember, 'Active']);
+      await conn.execute(
+        'INSERT INTO damayan_deductions (DeathCaseId,MemberId,Amount) SELECT ?, Id, ? FROM members WHERE member_status = ?' + scopeSql,
+        [dcResult.insertId, amountPerMember, 'Active', ...scopeParams]
+      );
       await SyncWrite.recordEntityWrite(conn, {
         entityType: 'death_case',
         localId: Number(dcResult.insertId),
@@ -3373,10 +3401,16 @@ ipcMain.handle('deduction:bulk', async (event, { quantity, reason, month, proces
       }
       const amountPerMember = qty * 5;
       const monthStr = /^\d{4}-\d{2}$/.test(String(month || '')) ? String(month) : '';
-      const where = monthStr
+      const mode = await InstallationMode.loadInstallationMode(conn);
+      const scopeBranchId = mode.completeProfile ? mode.branchId : null;
+      let where = monthStr
         ? "WHERE member_status='Active' AND TO_CHAR(registration_date, 'YYYY-MM') = ?"
         : "WHERE member_status='Active'";
       const whereParams = monthStr ? [monthStr] : [];
+      if (scopeBranchId != null) {
+        where += ' AND branch_id = ?';
+        whereParams.push(scopeBranchId);
+      }
       const [activeRows] = await conn.execute(`SELECT COUNT(*) as cnt FROM members ${where}`, whereParams);
       const totalMembers = activeRows[0].cnt;
       const totalDeduction = totalMembers * amountPerMember;
@@ -3424,8 +3458,17 @@ ipcMain.handle('deduction:individual', async (event, { memberId, amount, reason,
     if (locked) return locked;
 
     // Validate member exists and is active
-    const [member] = await pool.execute('SELECT Id, full_name, af_no FROM members WHERE Id = ? AND member_status = \'Active\'', [memberId]);
+    const [member] = await pool.execute('SELECT Id, full_name, af_no, branch_id FROM members WHERE Id = ? AND member_status = \'Active\'', [memberId]);
     if (!member.length) return { success: false, error: 'Member not found or not active' };
+    // Individual deductions follow the same branch rule as the bulk runs: the
+    // owning branch records the deduction.
+    const mode = await InstallationMode.loadInstallationMode(pool);
+    if (mode.completeProfile && Number(member[0].branch_id) !== mode.branchId) {
+      return {
+        success: false,
+        error: 'This member belongs to another branch. Record the deduction in the branch that owns the member.',
+      };
+    }
     if (!amount || amount <= 0) return { success: false, error: 'Amount must be greater than 0' };
 
     const conn = await pool.getConnection();
@@ -3475,13 +3518,20 @@ ipcMain.handle('deduction:preview', async (event, { month } = {}) => {
     if (!g.ok) return { success: false, error: g.error };
     const pool = db.getPool();
     const monthStr = /^\d{4}-\d{2}$/.test(String(month || '')) ? String(month) : '';
+    // Preview the same member set the bulk handler will deduct from.
+    const mode = await InstallationMode.loadInstallationMode(pool);
+    const scopeSql = mode.completeProfile ? ' AND branch_id = ?' : '';
+    const scopeParams = mode.completeProfile ? [mode.branchId] : [];
     if (!monthStr) {
-      const [rows] = await pool.execute("SELECT COUNT(*) as cnt FROM members WHERE member_status='Active'");
+      const [rows] = await pool.execute(
+        "SELECT COUNT(*) as cnt FROM members WHERE member_status='Active'" + scopeSql,
+        scopeParams
+      );
       return { success: true, count: rows[0].cnt, month: null };
     }
     const [rows] = await pool.execute(
-      "SELECT COUNT(*) as cnt FROM members WHERE member_status='Active' AND TO_CHAR(registration_date, 'YYYY-MM') = ?",
-      [monthStr]
+      "SELECT COUNT(*) as cnt FROM members WHERE member_status='Active' AND TO_CHAR(registration_date, 'YYYY-MM') = ?" + scopeSql,
+      [monthStr, ...scopeParams]
     );
     return { success: true, count: rows[0].cnt, month: monthStr };
   } catch (error) {
@@ -3501,15 +3551,21 @@ ipcMain.handle('hdaDeduction:bulk', async (event, { memberIds, amount, reason, p
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
+      // HDA deductions are batch operations: they cover only the installation's
+      // own members. Explicit ids from another branch are skipped, not applied.
+      const mode = await InstallationMode.loadInstallationMode(conn);
+      const scopeBranchId = mode.completeProfile ? mode.branchId : null;
       const decAmount = parseFloat(amount) || 0;
       if (decAmount <= 0) {
         await conn.rollback();
         return { success: false, error: 'Invalid deduction amount' };
       }
 
-      // If no memberIds provided, deduct from all active members
+      // If no memberIds provided, deduct from all active members of this branch
       if (!memberIds || memberIds.length === 0) {
-        const [allActive] = await conn.execute('SELECT Id FROM members WHERE member_status = ?', ['Active']);
+        const [allActive] = scopeBranchId == null
+          ? await conn.execute('SELECT Id FROM members WHERE member_status = ?', ['Active'])
+          : await conn.execute('SELECT Id FROM members WHERE member_status = ? AND branch_id = ?', ['Active', scopeBranchId]);
         memberIds = allActive.map(r => r.Id);
       }
       if (memberIds.length === 0) {
@@ -3520,8 +3576,12 @@ ipcMain.handle('hdaDeduction:bulk', async (event, { memberIds, amount, reason, p
       const processed = [];
       const skipped = [];
       for (const memberId of memberIds) {
-        const [member] = await conn.execute('SELECT full_name, af_no FROM members WHERE Id = ?', [memberId]);
+        const [member] = await conn.execute('SELECT full_name, af_no, branch_id FROM members WHERE Id = ?', [memberId]);
         if (member.length === 0) { skipped.push({ id: memberId, reason: 'Member not found' }); continue; }
+        if (scopeBranchId != null && Number(member[0].branch_id) !== scopeBranchId) {
+          skipped.push({ id: memberId, reason: 'Owned by another branch', name: member[0].full_name });
+          continue;
+        }
         // Check HDA balance: total HDA deposits (completed remittances) minus prior HDA deductions
         const [balRows] = await conn.execute(
           `SELECT COALESCE(SUM(rd.HDA), 0) - COALESCE((SELECT SUM(Amount) FROM hda_deductions WHERE MemberId = ?), 0) as hda_balance
@@ -5838,17 +5898,21 @@ function nextFutureRenewalAnniversary(member, today) {
 
 // True when the member has a genuine completed qualifying MF renewal that covers
 // the current term — i.e. they renewed even if `renewal_date` is stale. Genuine
-// means either a deposit in a real remittance slip (remId >= 11; the early
-// July/early-Aug bulk rows are import artifacts, see fix-renewal-dates.js), or a
-// renewal_success notification processed by the app — and the deposit is not the
-// initial registration fee. Returns the healed renewal_date (registration
-// anniversary in the year after the last genuine renewal), or null when not covered.
-async function getMemberPaidThroughDate(memberId, pool, today) {
+// means a deposit in a real remittance slip (on the Main Office, remId >= 11;
+// the early July/early-Aug bulk rows are import artifacts, see
+// fix-renewal-dates.js) or a renewal_success notification processed by the app —
+// and the deposit is not the initial registration fee. Branch installations have
+// no legacy import batch, so their cutoff is 0. Returns the healed renewal_date
+// (registration anniversary in the year after the last genuine renewal), or null
+// when not covered.
+async function getMemberPaidThroughDate(memberId, pool, today, options = {}) {
+  const isMainOffice = options.isMainOffice !== false;
+  const cutoffId = BusinessRules.renewalCutoffId(isMainOffice);
   const [mfRows] = await pool.execute(
     `SELECT r.DateDeposit FROM remittance_details rd JOIN remittances r ON rd.RemittanceId = r.Id
-     WHERE rd.MemberId = ? AND rd.MF IN (?, ?) AND r.Status = 'Completed' AND r.Id >= 11
+     WHERE rd.MemberId = ? AND rd.MF IN (?, ?) AND r.Status = 'Completed' AND r.Id >= ?
      ORDER BY r.DateDeposit DESC LIMIT 1`,
-    [memberId, BusinessRules.RULES.MF_DEFAULT, BusinessRules.RULES.MF_ALT]
+    [memberId, BusinessRules.RULES.MF_DEFAULT, BusinessRules.RULES.MF_ALT, cutoffId]
   );
 
   let lastRenewal = null;
@@ -5882,6 +5946,9 @@ async function checkMemberRenewals() {
   try {
     const pool = db.getPool();
     const results = { created: 0, inactivated: 0, renewed: 0 };
+    // Branch installations have no Main Office import batch, so the paid-through
+    // fallback must consider their remittance ids 1-10 too.
+    const mode = await InstallationMode.loadInstallationMode(pool);
 
     // Get active members with renewal_date
     const [members] = await pool.execute(
@@ -5934,7 +6001,9 @@ async function checkMemberRenewals() {
         // MF renewal covering the current term) are inactivated. A stale
         // renewal_date (e.g. reverted by a data migration) must not inactivate a
         // member who actually renewed — check their payment history first.
-        const paidThrough = await getMemberPaidThroughDate(member.Id, pool, today);
+        const paidThrough = await getMemberPaidThroughDate(member.Id, pool, today, {
+          isMainOffice: mode.isMainOffice,
+        });
         if (paidThrough) {
           // Member renewed based on their balance; heal the stale date instead.
           type = null;
@@ -6129,7 +6198,7 @@ async function checkOverdueRemittances() {
 
 // ===== RENEWAL HANDLER =====
 
-async function handleMemberRenewal(memberId, pool, renewal) {
+async function handleMemberRenewal(memberId, pool, renewal, options = {}) {
   try {
     // Get member with membership info
     const [members] = await pool.execute(
@@ -6185,8 +6254,12 @@ async function handleMemberRenewal(memberId, pool, renewal) {
     // and duplicate detail rows harmless. Once a member completes their first
     // genuine renewal, the MF selected on that renewal becomes permanent, so the
     // 2nd renewal is already locked and must reuse the same amount.
+    // Main Office ids 1-10 are the legacy registration import, never renewals;
+    // branches have no such batch, so their cutoff is 0.
+    const isMainOffice = options.isMainOffice !== false;
+    const cutoffId = BusinessRules.renewalCutoffId(isMainOffice);
     let renewalId = null;
-    if (renewal && renewal.remittanceId != null && Number(renewal.remittanceId) >= 11) {
+    if (renewal && renewal.remittanceId != null && Number(renewal.remittanceId) >= cutoffId) {
       const renewedAt = renewal.dateDeposit ? fmtLocal(renewal.dateDeposit) : fmtLocal(today);
       const [ledgerResult] = await pool.execute(
         `INSERT INTO member_renewals (member_id, remittance_id, remittance_detail_id, mf, renewed_at)
@@ -6228,7 +6301,7 @@ async function handleMemberRenewal(memberId, pool, renewal) {
       // registration fee. Use its count for ledger-eligible payments so a
       // re-saved remittance cannot inflate the badge; keep the legacy
       // increment for payments outside the ledger.
-      const ledgerEligible = renewal && renewal.remittanceId != null && Number(renewal.remittanceId) >= 11;
+      const ledgerEligible = renewal && renewal.remittanceId != null && Number(renewal.remittanceId) >= cutoffId;
       const newYears = ledgerEligible ? renewalCount : currentYears + 1;
 
       if (newYears >= 10) {

@@ -6,6 +6,8 @@
 //
 // Guarantees:
 //   - only rows originating from this installation and branch are packaged;
+//   - a branch recipient receives only events whose affected members belong to
+//     that branch; the owner recipient receives every pending event;
 //   - the outbox rows are locked, marked PACKAGED, and linked to a CREATED
 //     sync_packages row inside one transaction;
 //   - no business row is changed;
@@ -245,6 +247,105 @@ async function loadPendingRows(conn, limit) {
   return rows;
 }
 
+// Every UUID that identifies a member affected by an event. Aggregates carry
+// their full child set, so routing never has to guess from a header field.
+function collectAffectedMemberUuids(entityType, payload) {
+  const uuids = new Set();
+  const push = (value) => {
+    if (typeof value === 'string' && UUID_PATTERN.test(value)) uuids.add(value.toLowerCase());
+  };
+  if (!payload || typeof payload !== 'object') return [];
+  if (entityType === 'remittance') {
+    const details = Array.isArray(payload.details) ? payload.details : [];
+    for (const detail of details) push(detail && detail.member_uuid);
+  } else if (entityType === 'member_renewal' || entityType === 'hda_deduction') {
+    push(payload.member_uuid);
+  } else if (entityType === 'death_case') {
+    push(payload.member_uuid);
+    const deductions = Array.isArray(payload.deductions) ? payload.deductions : [];
+    for (const deduction of deductions) push(deduction && deduction.member_uuid);
+  }
+  return Array.from(uuids);
+}
+
+async function loadMemberBranchMap(conn, uuids) {
+  const map = new Map();
+  const chunkSize = 500;
+  for (let offset = 0; offset < uuids.length; offset += chunkSize) {
+    const chunk = uuids.slice(offset, offset + chunkSize);
+    const placeholders = chunk.map(() => '?').join(',');
+    const [rows] = await conn.execute(
+      `SELECT sync_uuid, branch_id FROM members WHERE sync_uuid IN (${placeholders})`,
+      chunk
+    );
+    for (const row of rows) {
+      map.set(String(row.sync_uuid).toLowerCase(), Number(row.branch_id));
+    }
+  }
+  return map;
+}
+
+async function lookupMemberBranch(conn, uuid, cache) {
+  if (!cache.memberBranches) cache.memberBranches = new Map();
+  if (!cache.memberBranches.has(uuid)) {
+    const loaded = await loadMemberBranchMap(conn, [uuid]);
+    cache.memberBranches.set(uuid, loaded.has(uuid) ? loaded.get(uuid) : null);
+  }
+  return cache.memberBranches.get(uuid);
+}
+
+// Effective branch of an event. A single owning branch is routable to that
+// branch; a mixed set, an unresolved member, or an unknown entity type is
+// owner-only (complete: false), never guessed.
+async function resolveEventRoute(conn, row, cache) {
+  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
+
+  if (row.entity_type === 'member') {
+    const direct = Number(payload.BranchId);
+    if (Number.isInteger(direct) && direct >= 1) {
+      return { complete: true, branchId: direct };
+    }
+    const branchId = await lookupMemberBranch(conn, String(row.entity_sync_uuid).toLowerCase(), cache);
+    return { complete: branchId != null, branchId };
+  }
+
+  if (row.entity_type === 'remittance') {
+    const uuids = collectAffectedMemberUuids('remittance', payload);
+    if (uuids.length === 0) {
+      // Legacy details without a member link: fall back to the header branch.
+      const direct = Number(payload.BranchId);
+      if (Number.isInteger(direct) && direct >= 1) {
+        return { complete: true, branchId: direct };
+      }
+      return { complete: false, branchId: null };
+    }
+    return resolveMemberSet(conn, uuids, cache);
+  }
+
+  const uuids = collectAffectedMemberUuids(row.entity_type, payload);
+  if (uuids.length === 0) return { complete: false, branchId: null };
+  return resolveMemberSet(conn, uuids, cache);
+}
+
+async function resolveMemberSet(conn, uuids, cache) {
+  if (!cache.memberBranches) cache.memberBranches = new Map();
+  const missing = uuids.filter((uuid) => !cache.memberBranches.has(uuid));
+  if (missing.length > 0) {
+    const loaded = await loadMemberBranchMap(conn, missing);
+    for (const uuid of missing) {
+      cache.memberBranches.set(uuid, loaded.has(uuid) ? loaded.get(uuid) : null);
+    }
+  }
+  const branches = new Set();
+  for (const uuid of uuids) {
+    const branchId = cache.memberBranches.get(uuid);
+    if (branchId == null) return { complete: false, branchId: null };
+    branches.add(branchId);
+  }
+  if (branches.size !== 1) return { complete: false, branchId: null };
+  return { complete: true, branchId: Array.from(branches)[0] };
+}
+
 // Build one outbound package from PENDING outbox rows. The caller writes the
 // returned envelope to disk and then calls markPackageSent(). Supplying
 // options.writeEnvelope moves that write inside the transaction, so a failed
@@ -279,8 +380,10 @@ async function createOutboundPackage(pool, options = {}) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
-    const rows = await loadPendingRows(conn, limit);
-    if (rows.length === 0) {
+    // Scan the whole pending window: rows routed to another branch must stay
+    // PENDING, not be packed into this recipient's package.
+    const pending = await loadPendingRows(conn, MAX_EVENT_LIMIT);
+    if (pending.length === 0) {
       await conn.rollback();
       return {
         ok: false,
@@ -288,10 +391,11 @@ async function createOutboundPackage(pool, options = {}) {
         packageId: null,
         eventCount: 0,
         eventIds: [],
+        skippedCount: 0,
       };
     }
 
-    for (const row of rows) {
+    for (const row of pending) {
       if (String(row.origin_installation_id).toLowerCase() !== description.installationId) {
         throw new Error(
           `Outbox event ${row.event_id} belongs to another installation; refusing to package it.`
@@ -304,7 +408,37 @@ async function createOutboundPackage(pool, options = {}) {
       }
     }
 
-    const events = rows.map((row) => outboxRowToPackageEvent(row, {
+    // The recipient's declared role is authoritative when present; otherwise the
+    // package type implies it (owner -> branch, branch -> owner).
+    const recipientRole = recipient.role
+      || (description.role === 'OWNER' ? 'BRANCH' : 'OWNER');
+    const routeCache = {};
+    const selected = [];
+    let skippedCount = 0;
+    for (const row of pending) {
+      if (recipientRole === 'BRANCH') {
+        const route = await resolveEventRoute(conn, row, routeCache);
+        if (!route.complete || route.branchId !== recipient.branchId) {
+          skippedCount++;
+          continue;
+        }
+      }
+      selected.push(row);
+      if (selected.length >= limit) break;
+    }
+    if (selected.length === 0) {
+      await conn.rollback();
+      return {
+        ok: false,
+        reason: 'NO_ROUTABLE_EVENTS',
+        packageId: null,
+        eventCount: 0,
+        eventIds: [],
+        skippedCount,
+      };
+    }
+
+    const events = selected.map((row) => outboxRowToPackageEvent(row, {
       deviceId: description.deviceId,
     }));
     const built = buildPackage({
@@ -370,7 +504,7 @@ async function createOutboundPackage(pool, options = {}) {
       ]
     );
 
-    const placeholders = rows.map(() => '?').join(',');
+    const placeholders = selected.map(() => '?').join(',');
     await conn.execute(
       `UPDATE sync_outbox
           SET status = 'PACKAGED',
@@ -378,7 +512,7 @@ async function createOutboundPackage(pool, options = {}) {
               attempts = attempts + 1,
               last_error = NULL
         WHERE id IN (${placeholders})`,
-      [built.manifest.packageId, ...rows.map((row) => row.id)]
+      [built.manifest.packageId, ...selected.map((row) => row.id)]
     );
 
     await conn.commit();
@@ -390,6 +524,7 @@ async function createOutboundPackage(pool, options = {}) {
       manifest: built.manifest,
       eventCount: events.length,
       eventIds: events.map((event) => event.eventId),
+      skippedCount,
       fileSha256,
       senderKeyId: wrapped.senderKeyId,
       recipientKeyId: wrapped.recipientKeyId,

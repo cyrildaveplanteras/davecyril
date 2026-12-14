@@ -16,9 +16,11 @@ have been reviewed by a qualified reviewer.
 - Test rows are new and clearly named. Do not edit or delete existing rows.
 - Do not change a test member's AF No or Sales Coordinator after its member
   event has been exported. Those edits rewrite append-only history in v1.
-- Do not require a KAT-originated renewal in this pilot. The legacy Main Office
-  cutoff (`remittance.Id >= 11`) suppresses branch renewal ledger rows on a
-  fresh database. The renewal check runs owner-to-branch instead (section 6).
+- A qualifying KAT-originated renewal is now valid in this pilot: the Main
+  Office ids 1-10 exclusion applies only on the Main Office installation, so a
+  branch-local payment writes the renewal ledger row and locks MF. The owner-to-
+  branch renewal check in section 6 is still required to cover the other
+  direction.
 - Keep both pre-pilot backups until the pilot is signed off.
 - Rehearse every step on disposable copies before touching production data.
 
@@ -121,8 +123,9 @@ node scripts/test-sync-outbound.js --db
 It builds a six-event branch package (member, completed remittance aggregate,
 renewal ledger, member snapshot, HDA deduction, and a single-member death-case
 aggregate), imports and applies it into a second disposable database, returns
-the acknowledgment, and verifies closure. It does not exercise the Electron UI
-handlers or the branch renewal cutoff; those remain manual checks.
+the acknowledgment, and verifies closure. It also verifies owner-to-branch
+routing and the installation-mode renewal cutoff. The Electron UI handlers and
+the live renewal save remain manual checks.
 
 ## 5. Live pilot sequence (test data)
 
@@ -138,7 +141,9 @@ handlers or the branch renewal cutoff; those remain manual checks.
    (for example HDA ₱100), then record an HDA deduction against that balance
    (for example ₱25) and a single-member individual deduction (for example ₱5).
    Confirm the outbox contains the remittance aggregate, the HDA INSERT, and
-   the death-case aggregate with its damayan child.
+   the death-case aggregate with its damayan child. Batch and death-case
+   handlers cover only KAT-owned members in this installation; a foreign member
+   is rejected or reported as skipped.
 
 3. Confirm the outbox rows exist and are `PENDING`:
 
@@ -249,13 +254,35 @@ handlers or the branch renewal cutoff; those remain manual checks.
 4. Re-import the same acknowledgment file. It must be a no-op and must not
    create a second acknowledgment row.
 
-## 6. Owner-to-branch renewal check (test data)
+## 6. Renewal exchange checks (test data)
 
-This direction is required because the legacy Main Office cutoff prevents a
-KAT-originated renewal from writing a ledger row on a fresh branch database.
-Run the rehearsal against a restored production copy or another owner database
-whose remittance Ids are above the cutoff; a fresh owner database reproduces the
-same limitation.
+Two directions are checked. A branch-local renewal (KAT creates the payment)
+verifies the branch cutoff: the first genuine post-registration MF payment must
+write the ledger row locally. An owner-posted renewal verifies that the
+remittance aggregate, ledger row, and member snapshot reach KAT together. Run
+both against disposable copies before the live pilot.
+
+### KAT: branch-local renewal
+
+1. On KAT, record a completed MF 250 (or 350) test remittance for
+   `GH-KAT-00001` dated more than 90 days after registration. If the member has
+   no earlier qualifying MF payment, this is the first genuine renewal: it must
+   emit the remittance aggregate, one `member_renewal` ledger row, and one
+   member UPDATE snapshot, in that order.
+2. Confirm the ledger row, the MF lock, and the advanced renewal date:
+
+   ```sql
+   SELECT mr.mf, mr.renewed_at
+     FROM member_renewals mr
+     JOIN members m ON m."Id" = mr.member_id
+    WHERE m.af_no = 'GH-KAT-00001';
+
+   SELECT renewal_date, mf_locked, mf_locked_amount
+     FROM members WHERE af_no = 'GH-KAT-00001';
+   ```
+
+   Acceptance: exactly one ledger row for the local remittance, `mf_locked` is
+   true, and `mf_locked_amount` is the qualifying amount.
 
 ### Owner: create and export
 
@@ -277,6 +304,10 @@ same limitation.
    ```powershell
    npm run sync:exchange -- export --recipient C:\path\to\KAT-public-identity.json
    ```
+
+   The export includes only events whose affected members belong to KAT. Events
+   for owner-branch members stay `PENDING`; the command reports the skipped
+   count.
 
 4. Transfer the package to KAT and verify its digest.
 
@@ -330,8 +361,11 @@ The pilot passes only when all of these are true:
   member, and carry every damayan child;
 - a qualifying renewal on a posted owner remittance emits the remittance
   aggregate, one ledger row, and one member snapshot in that order, and the
-  branch applies all three without a missing-reference rejection (section 6;
-  this direction is required until the branch renewal cutoff is fixed);
+  branch applies all three without a missing-reference rejection (section 6);
+- a qualifying branch-local renewal writes its ledger row and locks MF on KAT,
+  and its package reaches the owner without conflicts;
+- an owner-to-branch export contains only events whose affected members belong
+  to that branch; unrelated owner-branch events stay `PENDING`;
 - the acknowledgment returns and closes the package and outbox rows;
 - replaying the package or acknowledgment changes nothing;
 - existing MO members, remittances, totals, numbers, users, roles, and settings

@@ -58,6 +58,7 @@
     INITIAL_MF_GRACE_DAYS: 90,
     MF_LOCK_RENEWAL: 1, // MF becomes permanently locked after the 1st genuine renewal
     OVERDUE_REMITTANCE_DAYS: 15,
+    MO_INITIAL_BATCH_MAX_ID: 10, // Main Office import batch: remittances 1-10
 
     // Payment milestones (₱)
     PAYMENT_MILESTONES: [10000, 20000, 50000, 100000],
@@ -114,6 +115,15 @@
   function isQualifyingMF(mf) {
     var mfNum = parseFloat(mf) || 0;
     return RULES.MF_OPTIONS.indexOf(mfNum) !== -1;
+  }
+
+  // First remittance id that can produce a renewal ledger row. Only the Main
+  // Office has the legacy initial-registration import batch (ids 1-10); a branch
+  // starts a fresh local number series, so its first genuine payment must still
+  // count. The 90-day initial-fee guard in classifyRenewalPayments and the live
+  // handler stays in force for every installation.
+  function renewalCutoffId(isMainOffice) {
+    return isMainOffice ? RULES.MO_INITIAL_BATCH_MAX_ID + 1 : 0;
   }
 
   // MF lock decision for a genuine renewal.
@@ -180,6 +190,7 @@
     calcCommission: calcCommission,
     calcMscCommission: calcMscCommission,
     isQualifyingMF: isQualifyingMF,
+    renewalCutoffId: renewalCutoffId,
     mfLockDecision: mfLockDecision,
     classifyRenewalPayments: classifyRenewalPayments,
     deathBenefitLabel: deathBenefitLabel

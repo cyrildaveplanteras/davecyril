@@ -97,6 +97,13 @@ t('constants are centralized', () => {
   assert.strictEqual(BusinessRules.RULES.REQUIRED_MSC, 100);
   assert.strictEqual(BusinessRules.RULES.OVERALL_PAYMENT_MIN, 650);
 });
+t('renewal cutoff: Main Office excludes the legacy ids 1-10', () => {
+  assert.strictEqual(BusinessRules.RULES.MO_INITIAL_BATCH_MAX_ID, 10);
+  assert.strictEqual(BusinessRules.renewalCutoffId(true), 11);
+});
+t('renewal cutoff: branch installations start at id 1', () => {
+  assert.strictEqual(BusinessRules.renewalCutoffId(false), 0);
+});
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed > 0 ? 1 : 0);

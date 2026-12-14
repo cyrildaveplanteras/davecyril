@@ -4,6 +4,7 @@
 const { applySchema } = require('./pg-schema');
 const { applySyncSchema } = require('./pg-sync-schema');
 const BusinessRules = require('./business-rules');
+const InstallationMode = require('./installation-mode');
 
 async function seedUsers(pool) {
   const [existing] = await pool.execute('SELECT COUNT(*) as cnt FROM "users"');
@@ -297,6 +298,12 @@ async function backfillMemberRenewals(pool) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    // Main Office ids 1-10 are the legacy registration import and never count as
+    // renewals. A branch database starts at id 1, so its cutoff is 0 and every
+    // qualifying payment is classified (the grace window still excludes the
+    // initial fee).
+    const mode = await InstallationMode.loadInstallationMode(conn);
+    const cutoffId = BusinessRules.renewalCutoffId(mode.isMainOffice);
     const [payments] = await conn.execute(
       `SELECT m."Id" AS member_id, m.registration_date, m."CreatedAt" AS created_at,
               rd."Id" AS detail_id, rd."RemittanceId" AS remittance_id, rd."MF" AS mf,
@@ -334,8 +341,8 @@ async function backfillMemberRenewals(pool) {
       // renewal candidates; applying the grace window again would drop their
       // first genuine renewal. Otherwise anchor on the later of registration
       // and record creation (backdated/imported records).
-      const initialBatch = info.payments.some(p => p.remittanceId < 11);
-      const candidates = info.payments.filter(p => p.remittanceId >= 11);
+      const initialBatch = info.payments.some(p => p.remittanceId < cutoffId);
+      const candidates = info.payments.filter(p => p.remittanceId >= cutoffId);
       const anchor = initialBatch ? null : laterDate(info.registration, info.created);
       const renewals = BusinessRules.classifyRenewalPayments(candidates, anchor);
       for (const rn of renewals) {
