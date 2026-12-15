@@ -209,8 +209,10 @@ Backfill validation: every synchronized table reports 100% UUIDs, zero duplicate
 13. **Resolved 2026-12-14 — branch renewal cutoff.** The `remittance.Id >= 11` exclusion now applies only when the installation is the Main Office (`MO`) or has no complete sync profile. Branch installations use cutoff 0, so their first genuine post-registration payment writes the ledger row that locks MF; the 90-day initial-fee guard still excludes the registration fee. Implemented through `BusinessRules.renewalCutoffId` in `getMemberPaidThroughDate`, `handleMemberRenewal` (including the honorary ledger gate), and `backfillMemberRenewals`. Main Office history is unchanged: the 637 existing renewals and their ids are untouched. Covered by `scripts/test-installation-mode.js --db`, `scripts/test-business-rules.js`, and `scripts/test-mf-lock.js`.
 
 Review packet prepared: `docs/sync/CRYPTO_KEY_MANAGEMENT_REVIEW.md` (2026-12-15,
-baseline `2ddc760`). It records the design, key lifecycle, threat model,
+baseline `db603ed`). It records the design, key lifecycle, threat model,
 self-identified findings KM-01 through KM-20, and a reviewer sign-off block.
-Preparing the packet does not satisfy item 4; the qualified review remains open.
+KM-05 (recipient registry enforcement) is fixed in the same baseline; packaging
+now refuses an unregistered or inactive recipient encryption key. Preparing the
+packet does not satisfy item 4; the qualified review remains open.
 
 The owner key registered in this phase is suitable for controlled pilot testing. It is not a substitute for the security review required before exchanging real member or financial data.

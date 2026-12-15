@@ -2,7 +2,7 @@
 
 Status: **Prepared for qualified review — not approved**
 Prepared: **2026-12-15**
-Implementation baseline: **`2ddc7605a53708aa12b6a66fdfa53a50e2802cc1`**
+Implementation baseline: **`db603ed89dad529b3a1190a05892bcc115903269`**
 Review gate: **no real member or financial data may be exchanged until this review is signed off**
 Companions: `PHASE0_DECISION_REGISTER.md`, `PILOT_RUNBOOK_KAT.md`,
 `CORRECTION_AND_DELETION_RULES.md`
@@ -395,9 +395,15 @@ the package type to match the receiver role; and the dependency graph to be
 acyclic and resolvable.
 
 `selectRecipientKey` selects an active X25519 key for a branch or
-installation and refuses an ambiguous branch match. The registry is
-authoritative for recipient selection in the policy module, but the operator
-CLI does not yet enforce it on export (KM-05).
+installation and refuses an ambiguous branch match. The registry is also
+enforced at packaging time: `createOutboundPackage` and
+`createAcknowledgmentPackage` load the recipient installation's rows inside the
+packaging transaction and call `evaluateRecipientRegistration`. The recipient
+encryption key must be `ACTIVE`, within `validFrom`/`validUntil`, and bound to
+the same installation id, branch id, device id, and full public key. An
+unknown, pending, revoked, expired, or mismatched key fails closed before any
+outbox row is locked or package row is written. This closes the original KM-05
+gap; the policy and refusal tests are listed in section 12.
 
 ## 6. Key lifecycle and current operational state
 
@@ -408,7 +414,7 @@ CLI does not yet enforce it on export (KM-05).
 | Export public | `sync-exchange identity` writes a public-only bundle. | Share out of band. | No bundle signature or fingerprint ceremony; see KM-01. |
 | Exchange | Manual file copy. | Controlled folder or removable media; record package id and SHA-256. | Metadata is visible; see KM-15. |
 | Register | `sync-exchange register` validates the bundle, writes registry rows, records the first active Admin id. | Run on both sides; re-running is idempotent. | No proof of possession or fingerprint check; see KM-01. |
-| Use | `export` signs and encrypts; `import` verifies, trusts, stages, applies; `ack` returns a signed acknowledgment. | Plan first; apply with `--apply`; acknowledge only after review. | Export does not require the recipient to be registered; see KM-05. |
+| Use | `export` signs and encrypts; `import` verifies, trusts, stages, applies; `ack` returns a signed acknowledgment. | Plan first; apply with `--apply`; acknowledge only after review. | None for recipient approval; the packager requires an active, registry-bound encryption key (KM-05 closed). |
 | Rotate | No command. The registry model supports multiple active keys and `validUntil`, but the identity bootstrap refuses to replace an existing file. | None approved. | Rotation is not operable; see KM-03. |
 | Revoke | `revokeKey` updates one registry row; no CLI or UI; no peer notification. | None approved. | Revocation is not operable or distributed; see KM-04. |
 | Recover | No identity backup/export/restore command. Passphrase fallback protects the file but does not recover a lost one. | None approved. | Loss of the file or passphrase is unrecoverable; see KM-02. |
@@ -431,6 +437,9 @@ implementation is designed to provide:
 - **Recipient binding.** The recipient key id is in the payload AAD and the
   wrap AAD; unwrapping requires the matching private key; `planImport` checks
   the intended recipient against the local installation and branch.
+- **Recipient approval at packaging time.** The packager consults the local
+  registry and refuses an unknown, inactive, not-yet-valid, expired, revoked,
+  or metadata-mismatched recipient encryption key before writing a package.
 - **Replay resistance while bookkeeping survives.** Package ids are unique,
   staging is idempotent, processed event ids are not applied twice, and package
   status transitions are guarded. There is no time-based expiry; see KM-11 for
@@ -468,7 +477,7 @@ Severity is a pre-review assessment, not a reviewer conclusion.
 | KM-02 | High | No private-key backup, export, or recovery procedure. | Yes |
 | KM-03 | High | Key rotation is not implemented. | Yes |
 | KM-04 | High | Revocation is DB-only, not distributed, and historical-package policy is undefined. | Yes |
-| KM-05 | High | Export/ack do not require the recipient to be registered locally. | Yes |
+| KM-05 | Resolved | Export/ack now require the recipient's encryption key to be ACTIVE and registry-bound. | No (fixed in `db603ed`) |
 | KM-06 | High | 5-year package retention is not linked to key retention/destruction. | Yes |
 | KM-07 | Medium | Key audit trail is not append-only and does not record the revoker. | Yes, before real data |
 | KM-08 | Medium | Passphrase policy, scrypt parameters, and env-var handling need review. | Reviewer decision |
@@ -484,6 +493,10 @@ Severity is a pre-review assessment, not a reviewer conclusion.
 | KM-18 | Low | Acknowledgment results are not cross-checked against the original package's events. | Harden |
 | KM-19 | Low | Private-key export and identity-overwrite APIs are available to future callers. | Harden/document |
 | KM-20 | Info | No published canonical-JSON test vectors for independent implementations. | Document |
+
+KM-05 is retained for traceability and marked resolved at the review baseline.
+Every other finding remains open unless the reviewer records a different
+disposition in section 13.
 
 ### KM-01 — Public identity bundles are unauthenticated
 
@@ -557,21 +570,29 @@ whether historical packages are verified against status-at-signing or current
 status, and how retained packages remain auditable. Record a stop condition
 for the pilot if a key is suspected compromised.
 
-### KM-05 — Export and acknowledgment do not require a registered recipient
+### KM-05 — Recipient registry enforcement (resolved)
 
-`sync-exchange export` builds a recipient descriptor directly from the
-`--recipient` public identity file. `createOutboundPackage` validates its shape
-and encrypts to its X25519 key, but does not consult `sync_key_registry`.
-`sync-exchange ack` follows the same pattern. A wrong or swapped bundle can
-therefore cause member or financial data to be encrypted to a key the owner
-never approved.
+Original finding: `sync-exchange export` built a recipient descriptor directly
+from the `--recipient` public identity file. `createOutboundPackage` validated
+its shape and encrypted to its X25519 key without consulting
+`sync_key_registry`; `sync-exchange ack` followed the same pattern. A wrong or
+swapped bundle could therefore cause member or financial data to be encrypted
+to a key the owner never approved.
 
-Recommendation: before packaging, load the active registry for the recipient
-installation and require an exact match on key id, public key, branch id, and
-device id. Fail closed with a clear message; only add an explicit override if
-the owner approves one. Add a test that a syntactically valid but unregistered
-bundle is refused. This is a small code change and is recommended before the
-test-data pilot as well, because it removes an easy operator-error path.
+Resolution in `db603ed`: both packaging paths now load the recipient
+installation's registry rows inside the packaging transaction and call
+`evaluateRecipientRegistration`. The recipient encryption key must be `ACTIVE`,
+within its validity window, and match the installation id, branch id, device
+id, and full public key. Unknown, pending, revoked, expired, not-yet-valid, or
+mismatched keys fail closed before the outbox rows are locked or a
+`sync_packages` row is written. The CLI usage text states that the recipient
+must be registered first. `scripts/test-sync-key-registry.js` covers the
+policy (active, unknown, revoked, expired, validity window, branch, and device
+cases), and `scripts/test-sync-outbound.js -- --db` refuses a syntactically
+valid but unregistered bundle and verifies that the outbox stays `PENDING`.
+
+A future explicit override, if approved, must be a separate owner decision and
+must be audited; none is provided in v1.
 
 ### KM-06 — Package retention is not linked to key retention
 
@@ -763,7 +784,7 @@ test vectors as part of the review package.
 | KM-02 | Acceptable for test data if the identity file is backed up or the pilot can be re-provisioned. | Blocking; owner and branch recovery must be tested. |
 | KM-03 | Acceptable for a short pilot if no rotation or compromise occurs. | Blocking; rotation must be operable and rehearsed. |
 | KM-04 | Acceptable only if a stop condition and manual revocation path are written down. | Blocking; revocation must be owner-controlled and distributed. |
-| KM-05 | Recommended before the pilot; easy to fix. | Blocking; recipient must be registry-approved. |
+| KM-05 | Fixed in `db603ed`; packaging refuses an unregistered recipient. | Fixed; no remaining action. |
 | KM-06 | Not critical for disposable test data. | Blocking; retention and key destruction must be decided. |
 | KM-07 | Record key ids and registrations in the pilot log. | Should be fixed before real data. |
 | KM-08 | Use a dedicated shell and do not reuse a production passphrase. | Reviewer decision; strengthen if needed. |
@@ -842,7 +863,9 @@ or tooling before they can be used.
 
 ### 11.2 Package exchange
 
-1. Confirm the recipient's key id is the one verified in 11.1.
+1. Confirm the recipient's key id is the one verified in 11.1 and is `ACTIVE`
+   in the local registry. The packager refuses an unregistered or inactive
+   recipient key, so a failure here means the registration step is incomplete.
 2. Run `export` with the verified bundle; record the package id, event count,
    file path, and SHA-256.
 3. Carry the file through the controlled channel.
@@ -900,20 +923,20 @@ or tooling before they can be used.
 
 Environment: Windows, Node v26.7.0, npm 12.0.2, Electron 43.7.7, PostgreSQL
 17.11. All commands were run on 2026-12-15 against baseline
-`2ddc7605a53708aa12b6a66fdfa53a50e2802cc1` with `sync.enabled = false`.
+`db603ed89dad529b3a1190a05892bcc115903269` with `sync.enabled = false`.
 
 | Suite | Checks | Result | Notes |
 |---|---:|---|---|
 | `npm run test:sync-envelope` | 62 | PASS | Signature, digest, tamper, wrong recipient, size caps, header validation, inner-package binding, no Electron/DB dependency. |
 | `npm run test:sync-installation` | 101 | PASS | Key generation, public bundle, safeStorage fake, passphrase round-trip, wrong passphrase, tamper, no-overwrite, file permissions, no Electron/DB dependency. |
-| `npm run test:sync-key-registry` | 54 | PASS | Key-id binding, trust reasons, status/validity/branch/installation checks, recipient selection, ambiguity rejection. |
+| `npm run test:sync-key-registry` | 62 | PASS | Key-id binding, trust reasons, status/validity/branch/installation checks, recipient selection, ambiguity rejection, and recipient-registration policy. |
 | `npm run test:sync-key-registry-db` | 39 | PASS | Idempotent registration, conflict rejection, revocation, filters, no private-key column; disposable `goldenhope_sync_key_registry_test`. |
 | `npm run test:sync-package` | 65 | PASS | Stable JSON, digest, manifest/event validation, semver, sizes, chunking, duplicates, acknowledgment codec. |
 | `npm run test:sync-import` | 41 | PASS | Sender trust, recipient scope, provenance, package types, dependency cycles, unsupported versions. |
 | `npm run test:sync-installation-bootstrap` | 60 | PASS | Provision one-shot, existing identity, profile mismatch, passphrase/safeStorage states, no key replacement. |
-| `npm run test:sync-outbound -- --db` | 105 | PASS | Two disposable installations, envelope round-trip, wrong recipient, owner/branch routing, six-event pilot set, acknowledgment closure. |
+| `npm run test:sync-outbound -- --db` | 108 | PASS | Two disposable installations, envelope round-trip, wrong recipient, unregistered-recipient refusal with outbox rollback, owner/branch routing, six-event pilot set, acknowledgment closure. |
 | `npm run test:electron-smoke` | 36 | PASS | Real IPC handlers on a disposable KAT database; Admin/Encoder permissions, numbering, outbox order; no production database or userData. |
-| **Total** | **563** | **PASS** | 527 sync checks + 36 Electron smoke checks. |
+| **Total** | **574** | **PASS** | 538 sync checks + 36 Electron smoke checks. |
 
 These tests demonstrate functional behavior and adversarial cases in the
 implemented code. They do not replace an independent review of the
@@ -1021,3 +1044,4 @@ Reviewer signature: ______________________________  Date: ______________
 | Version | Date | Author | Change |
 |---|---|---|---|
 | 1.0 | 2026-12-15 | OpenCode | Initial review packet prepared at baseline `2ddc760`; review pending. |
+| 1.1 | 2026-12-15 | OpenCode | KM-05 closed in `db603ed`: packaging now requires an `ACTIVE`, registry-bound recipient encryption key. Evidence refreshed to 574 checks. |

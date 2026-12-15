@@ -9,8 +9,9 @@ have been reviewed by a qualified reviewer.
 
 The review packet is `docs/sync/CRYPTO_KEY_MANAGEMENT_REVIEW.md`. It is
 prepared, not approved. Read it before provisioning: it lists the blocking
-findings that apply even to the pilot, including the public-identity fingerprint
-check and the recipient-registry gap.
+findings that apply even to the pilot, especially the public-identity
+fingerprint check. Recipient registry enforcement is already implemented: the
+packager refuses an unregistered or inactive recipient key.
 
 **Rules carried into the pilot:**
 
@@ -112,6 +113,13 @@ npm run sync:exchange -- register --identity C:\path\to\KAT-public-identity.json
 
 Both commands are idempotent. A conflicting key under the same key id must stop
 the pilot and be investigated.
+
+Registration must happen before any export or acknowledgment. The packager loads
+the recipient's local registry rows and refuses the package if the encryption
+key is missing, not `ACTIVE`, outside its validity window, or bound to a
+different installation, branch, device, or public key. If an `export` or `ack`
+fails with a recipient-registration error, re-run `register` with the verified
+bundle and check the key ids over the second channel; do not work around it.
 
 ## 4. Rehearsal on disposable copies
 
@@ -390,6 +398,9 @@ The pilot passes only when all of these are true:
   and its package reaches the owner without conflicts;
 - an owner-to-branch export contains only events whose affected members belong
   to that branch; unrelated owner-branch events stay `PENDING`;
+- an export or acknowledgment to a recipient whose encryption key is not
+  `ACTIVE` in the local registry is refused before a package is written, and
+  the outbox rows stay `PENDING`;
 - the acknowledgment returns and closes the package and outbox rows;
 - replaying the package or acknowledgment changes nothing;
 - existing MO members, remittances, totals, numbers, users, roles, and settings
