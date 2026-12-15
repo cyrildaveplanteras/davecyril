@@ -29,7 +29,8 @@ have been reviewed by a qualified reviewer.
 On both installations:
 
 1. GoldenHope starts normally and the normal Admin/Encoder workflows still pass
-   the manual smoke test.
+   the manual smoke test. The handler paths can be checked beforehand with
+   `npm run test:electron-smoke` (disposable database only).
 2. The sync schema is present. `npm run sync:exchange -- status` must report
    `"schemaEnabled": true`, `"syncEnabled": false`, and a valid installation
    identity.
@@ -124,8 +125,26 @@ It builds a six-event branch package (member, completed remittance aggregate,
 renewal ledger, member snapshot, HDA deduction, and a single-member death-case
 aggregate), imports and applies it into a second disposable database, returns
 the acknowledgment, and verifies closure. It also verifies owner-to-branch
-routing and the installation-mode renewal cutoff. The Electron UI handlers and
-the live renewal save remain manual checks.
+routing and the installation-mode renewal cutoff.
+
+The Electron handlers are exercised by an automated harness against a disposable
+database:
+
+```powershell
+npm run test:electron-smoke
+```
+
+It logs in as an Admin, then covers the deduction preview, HDA deduction, bulk
+and individual deductions, death-case processing, and the two-payment renewal
+save (the first payment is treated as the initial fee; the second writes the
+renewal ledger row and MF lock, and emits the remittance, `member_renewal`, and
+member snapshot outbox events in that order). It then logs in as an Encoder and
+verifies that remittance saves are allowed while death-case and bulk-deduction
+handlers are denied. The harness refuses to run against `goldenhope_db` and
+never touches the real userData or identity files.
+
+A human click-through of the normal UI and the live renewal save remain manual
+checks.
 
 ## 5. Live pilot sequence (test data)
 

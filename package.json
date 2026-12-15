@@ -38,6 +38,7 @@
     "test:sync-staging": "node scripts/test-sync-staging.js",
     "test:sync-write": "node scripts/test-sync-write.js",
     "test:installation-mode": "node scripts/test-installation-mode.js",
+    "test:electron-smoke": "electron scripts/test-electron-smoke.js",
     "pack": "electron-builder --dir",
     "dist": "electron-builder",
     "dist:win": "node scripts/build-win.js"
