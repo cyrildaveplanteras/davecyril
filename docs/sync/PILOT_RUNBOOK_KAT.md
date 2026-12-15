@@ -13,6 +13,14 @@ findings that apply even to the pilot, especially the public-identity
 fingerprint check. Recipient registry enforcement is already implemented: the
 packager refuses an unregistered or inactive recipient key.
 
+**Mandatory before registration:** fingerprint each public identity bundle with
+`npm run sync:exchange -- fingerprint --identity <bundle>`, compare the
+fingerprint plus the installation profile, both key ids, and both full public
+keys with the other installation over a second channel, and record the verified
+values in the pilot log. Do not register a bundle that has not passed this
+check. Registration and revocation append audit rows to `sync_key_events`; an
+idempotent re-registration appends nothing.
+
 **Rules carried into the pilot:**
 
 - `sync.enabled` stays `false` on both installations. The exchange is manual.
@@ -47,6 +55,10 @@ On both installations:
 5. The public identity bundles have been exchanged out of band:
    - owner: `owner-public-identity.json`
    - branch: `KAT-public-identity.json`
+6. Each bundle has been fingerprinted and the fingerprint display/digest,
+   installation id, branch, device, both key ids, and both full public keys have
+   been compared between operators over a second channel and recorded in the
+   pilot log before registration.
 
 ## 2. Provision the Katipunan identity (first time only)
 
@@ -96,23 +108,50 @@ never copy the owner database's `installation.id`.
    `%USERPROFILE%\Documents\GoldenHopeSync`. The private keys stay in
    `%APPDATA%\goldenhope-app\sync\installation.identity`; never copy that file
    to the other machine.
+7. Fingerprint the exported bundle and record its fingerprint display, full
+   digest, both key ids, both full public keys, and the bundle SHA-256 in the
+   pilot log:
 
-## 3. Register the peer keys
+   ```powershell
+   npm run sync:exchange -- fingerprint --identity %USERPROFILE%\Documents\GoldenHopeSync\KAT-public-identity.json
+   ```
 
-On the KAT machine, trust the owner bundle:
+   Compare those values with the owner operator over a second channel (in
+   person, phone, or a separately authenticated message) before the owner
+   registers the KAT bundle. A mismatch stops the pilot.
+
+## 3. Verify fingerprints and register the peer keys
+
+Before registering on each side, fingerprint the received bundle and compare
+the result with the values supplied by the other installation over the second
+channel. Confirm the fingerprint display and full digest, installation id,
+role, branch id/code, device id, both key ids, and both full public keys. Record
+the date, both operators, and the verified values in the pilot log. Do not
+register if anything differs.
+
+On the KAT machine, verify and then trust the owner bundle:
 
 ```powershell
+npm run sync:exchange -- fingerprint --identity C:\path\to\owner-public-identity.json
 npm run sync:exchange -- register --identity C:\path\to\owner-public-identity.json
 ```
 
-On the owner machine, trust the KAT bundle:
+On the owner machine, verify and then trust the KAT bundle:
 
 ```powershell
+npm run sync:exchange -- fingerprint --identity C:\path\to\KAT-public-identity.json
 npm run sync:exchange -- register --identity C:\path\to\KAT-public-identity.json
 ```
 
-Both commands are idempotent. A conflicting key under the same key id must stop
-the pilot and be investigated.
+Both `register` commands are idempotent. A conflicting key under the same key
+id must stop the pilot and be investigated. Actual insertion appends one
+`REGISTERED` row per key to `sync_key_events`; an idempotent re-registration
+appends no event. Confirm the audit rows after registration:
+
+```sql
+SELECT key_id, event_type, actor_user_id, occurred_at, reason
+  FROM sync_key_events ORDER BY id;
+```
 
 Registration must happen before any export or acknowledgment. The packager loads
 the recipient's local registry rows and refuses the package if the encryption
@@ -387,6 +426,11 @@ The pilot passes only when all of these are true:
 - one test member travels from KAT to MO with the same AF number and KAT
   branch ownership;
 - the package digest and signature verify on both sides;
+- both public identity bundles were fingerprinted; the fingerprint display and
+  full digest, installation profile, key ids, and full public keys were
+  verified over a second channel and recorded before registration; and
+  `sync_key_events` shows the expected `REGISTERED` rows with no unexpected
+  events;
 - the owner applies the branch package once and records no conflicts;
 - a completed HDA-bearing remittance, an HDA deduction, and a single-member
   death case created on KAT apply to the owner once, resolve the KAT test
@@ -430,6 +474,11 @@ Record for each exchange:
 - date and operator;
 - source and destination installation ids;
 - package id, type, event count, file name, SHA-256 digest;
+- verified public-identity fingerprint display and full digest, installation
+  id, branch, device, and both key ids/full public keys from the initial
+  exchange;
+- key audit events recorded in `sync_key_events` (key id, event type, actor,
+  timestamp, reason);
 - sender and recipient key ids;
 - apply result (applied/conflicts/rejected), acknowledgment id and result;
 - outbox/package status after closure;

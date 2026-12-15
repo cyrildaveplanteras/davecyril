@@ -3,6 +3,7 @@
 Status: **Prepared for qualified review — not approved**
 Prepared: **2026-12-15**
 Implementation baseline: **`db603ed89dad529b3a1190a05892bcc115903269`**
+Hardening pass: **`060948acfc728939d4e8e380fd5e2107a9153ea1`** (KM-01, KM-07, KM-09, KM-12, KM-18)
 Review gate: **no real member or financial data may be exchanged until this review is signed off**
 Companions: `PHASE0_DECISION_REGISTER.md`, `PILOT_RUNBOOK_KAT.md`,
 `CORRECTION_AND_DELETION_RULES.md`
@@ -56,7 +57,8 @@ gate.
 - `scripts/sync-exchange.js`, `scripts/sync-bootstrap-owner.js`, and
   `scripts/sync-provision-branch.js` — operator provisioning and exchange.
 - The local identity file, public identity bundles, package files, and the
-  `sync_key_registry` table as they are used by the above.
+  `sync_key_registry` table and its `sync_key_events` audit log as they are
+  used by the above.
 
 ### Out of scope
 
@@ -145,8 +147,9 @@ Trust bootstrapping is out of band:
   primitives and a cryptographically secure random source.
 - The owner machine and the owner registry are trusted. A local administrator
   who can alter `sync_key_registry` can alter trust decisions.
-- The operator verifies public identity fingerprints through a second channel
-  before registration (see KM-01; this is not yet enforced by the runbook).
+- The operator runs the public-identity fingerprint command and verifies the
+  fingerprint, key ids, and full public keys through a second channel before
+  registration, as required by the pilot runbook (see KM-01).
 - Installation clocks are close enough for `validFrom`/`validUntil` checks;
   there is no trusted timestamp authority.
 - `installation.id` is unique per database and is never copied between
@@ -256,9 +259,10 @@ The header is limited to 64 KiB. The complete envelope is limited to the
 4. Encrypt the compressed payload with AES-256-GCM using the DEK, the payload
    nonce, and AAD `GHSYNC1|<packageId>|<recipientKeyId>`. The tag is appended.
 5. Generate a fresh ephemeral X25519 key pair.
-6. Perform X25519 with the recipient's public key. Derive a 256-bit KEK with
-   HKDF-SHA256, using the wrap nonce as salt and the package id plus recipient
-   key id as info.
+6. Reject a low-order X25519 recipient public key, perform X25519 with the
+   recipient's public key, assert that the shared secret is not all zeros, and
+   derive a 256-bit KEK with HKDF-SHA256, using the wrap nonce as salt and the
+   package id plus recipient key id as info.
 7. Wrap the DEK with AES-256-GCM using the KEK, the wrap nonce, and AAD
    `GHSYNC1|<packageId>|<recipientKeyId>|<ephemeralPublicKey>`.
 8. Build the header, sign the canonical unsigned header with Ed25519, and
@@ -282,8 +286,9 @@ transaction, so the outbox rows stay `PENDING` rather than being marked
    the claimed key id.
 5. Optionally enforce an expected package id and expected sender key id.
 6. Require the caller's X25519 private key to derive the header's recipient key
-   id, perform X25519 with the ephemeral public key, derive the KEK, and unwrap
-   the DEK.
+   id, reject a low-order ephemeral public key, perform X25519 with the
+   ephemeral public key, assert that the shared secret is not all zeros, derive
+   the KEK, and unwrap the DEK.
 7. Decrypt the payload, verify the GCM tag, and decompress with a hard output
    limit of 50 MiB + 1 byte.
 8. Parse the inner package and require its `packageId` and optional `keyId` to
@@ -347,6 +352,10 @@ directory. It has two protection modes.
 - No IV, tag, or KDF fields are allowed in this mode.
 - Decryption requires the same OS credential-store context (DPAPI user
   profile on Windows, Keychain on macOS, libsecret on Linux).
+- One shared `safeStorageAvailable` policy in `sync-installation.js` gates
+  both create and load paths (including bootstrap and CLI). It requires
+  `isEncryptionAvailable() === true` and rejects the Linux `basic_text`
+  backend, so a plaintext-like backend falls back to the passphrase path.
 
 **Passphrase mode**
 
@@ -377,7 +386,25 @@ registered_by, created_at, updated_at
 Keys are `SIGNING`/`Ed25519` or `ENCRYPTION`/`X25519`. Status is `PENDING`,
 `ACTIVE`, `EXPIRED`, or `REVOKED`. Registration is idempotent for an identical
 key and refuses to rebind a key id to different metadata. Rows are never
-deleted.
+deleted. Low-order X25519 public keys are rejected by envelope parsing and by
+registry normalization/registration.
+
+`sync_key_events` is an append-only audit log for the registry:
+
+```
+id, key_id, event_type, actor_user_id, occurred_at, reason,
+old_values, new_values, created_at
+```
+
+`event_type` is constrained to `REGISTERED` or `REVOKED`. An event row is
+appended only on an actual key insertion or revocation. Idempotent
+re-registration, conflicting registration, repeated revocation, and attempted
+reactivation append no event. Registration records the registering Admin id as
+`actor_user_id`; revocation accepts an optional integer `revokedBy` (>= 1) and
+records it as `actor_user_id`. Rows are never updated or deleted; there is no
+reactivation path. `loadKeyEvents` provides a read-only query for the log. The
+table is additive in the schema module and is verified on disposable databases;
+it has not yet been applied to the production database.
 
 Sender trust checks, in order:
 
@@ -411,15 +438,15 @@ gap; the policy and refusal tests are listed in section 12.
 |---|---|---|---|
 | Generate | `createInstallationIdentity` uses `crypto.generateKeyPairSync` for Ed25519 and X25519. | Owner: `sync:bootstrap-owner`. Branch: provision profile + first app start. | None identified in the generation path. |
 | Protect | `safeStorage.encryptString`, or scrypt + AES-256-GCM fallback. Existing files are never replaced. | Run on the target machine; keep the identity file off shared media. | No backup or recovery; see KM-02. |
-| Export public | `sync-exchange identity` writes a public-only bundle. | Share out of band. | No bundle signature or fingerprint ceremony; see KM-01. |
+| Export public | `sync-exchange identity` writes a public-only bundle; `sync-exchange fingerprint` prints its SHA-256 fingerprint and key ids. | Share the bundle out of band; compare the fingerprint, key ids, and full public keys over a second channel before registration. | Manual second-channel ceremony is mandatory; no bundle self-signature in v1; see KM-01. |
 | Exchange | Manual file copy. | Controlled folder or removable media; record package id and SHA-256. | Metadata is visible; see KM-15. |
-| Register | `sync-exchange register` validates the bundle, writes registry rows, records the first active Admin id. | Run on both sides; re-running is idempotent. | No proof of possession or fingerprint check; see KM-01. |
+| Register | `sync-exchange register` validates the bundle, writes registry rows, appends a `REGISTERED` row to `sync_key_events`, and records the Admin id. | Run only after fingerprint verification; re-running is idempotent and appends no event. | Proof of possession or signed bundle remains a possible v2 enhancement; see KM-01. |
 | Use | `export` signs and encrypts; `import` verifies, trusts, stages, applies; `ack` returns a signed acknowledgment. | Plan first; apply with `--apply`; acknowledge only after review. | None for recipient approval; the packager requires an active, registry-bound encryption key (KM-05 closed). |
 | Rotate | No command. The registry model supports multiple active keys and `validUntil`, but the identity bootstrap refuses to replace an existing file. | None approved. | Rotation is not operable; see KM-03. |
-| Revoke | `revokeKey` updates one registry row; no CLI or UI; no peer notification. | None approved. | Revocation is not operable or distributed; see KM-04. |
+| Revoke | `revokeKey` updates one registry row, accepts optional `revokedBy`, and appends a `REVOKED` row to `sync_key_events`; no CLI or UI; no peer notification. | None approved. | Revocation is not operable or distributed; see KM-04. |
 | Recover | No identity backup/export/restore command. Passphrase fallback protects the file but does not recover a lost one. | None approved. | Loss of the file or passphrase is unrecoverable; see KM-02. |
 | Retire | No procedure. Deleting the identity would make retained packages unreadable. | None approved. | Retention and key destruction are unlinked; see KM-06. |
-| Audit | `registered_by`, `created_at`, `updated_at`, `revoked_at`, `revoked_reason`. | Record the registration and exchange in the pilot log. | No append-only key event log and no revoker identity; see KM-07. |
+| Audit | Registry timestamps plus append-only `sync_key_events` rows with event type, actor, reason, and old/new snapshots. | Record the registration, fingerprint values, and exchange in the pilot log. | KM-07 fixed in `060948a`; no CLI/UI viewer yet. |
 | Retain | Package/ack retention target is 5 years. | Keep package files and acknowledgments. | No key-retention policy for decryptability; see KM-06. |
 
 ## 7. Security properties claimed by the implementation
@@ -473,30 +500,30 @@ Severity is a pre-review assessment, not a reviewer conclusion.
 
 | ID | Severity | Finding | Blocks real data? |
 |---|---|---|---|
-| KM-01 | High | Public identity bundles are unauthenticated; registration trusts a file. | Yes |
+| KM-01 | Resolved | Fingerprint command and mandatory second-channel verification procedure added; registration trust still rests on operator verification. | No (fixed in `060948a`) |
 | KM-02 | High | No private-key backup, export, or recovery procedure. | Yes |
 | KM-03 | High | Key rotation is not implemented. | Yes |
 | KM-04 | High | Revocation is DB-only, not distributed, and historical-package policy is undefined. | Yes |
 | KM-05 | Resolved | Export/ack now require the recipient's encryption key to be ACTIVE and registry-bound. | No (fixed in `db603ed`) |
 | KM-06 | High | 5-year package retention is not linked to key retention/destruction. | Yes |
-| KM-07 | Medium | Key audit trail is not append-only and does not record the revoker. | Yes, before real data |
+| KM-07 | Resolved | Append-only `sync_key_events` audit log and `revokedBy` support added. | No (fixed in `060948a`) |
 | KM-08 | Medium | Passphrase policy, scrypt parameters, and env-var handling need review. | Reviewer decision |
-| KM-09 | Medium | `safeStorage` backend checks differ between bootstrap and loader. | Yes, before real data |
+| KM-09 | Resolved | `safeStorage` backend policy centralized; Linux `basic_text` rejected. | No (fixed in `060948a`) |
 | KM-10 | Medium | Sender role/package-type binding relies on which keys are registered, not an explicit check. | Yes, before real data |
 | KM-11 | Medium | Replay protection depends on sync bookkeeping surviving a database restore. | Procedure |
-| KM-12 | Low | No explicit X25519 all-zero shared-secret check. | Harden |
+| KM-12 | Resolved | Low-order X25519 keys and all-zero shared secrets rejected. | No (fixed in `060948a`) |
 | KM-13 | Low | No secure-memory zeroization. | Accept/document |
 | KM-14 | Info | Inner manifest digest excludes the manifest; inner signature fields are unused. | Document/v2 |
 | KM-15 | Info | File names, sizes, and timing expose metadata. | Accept/document |
 | KM-16 | Medium | Owner key sits on a general-purpose workstation; no HSM or dual control. | Threat-model decision |
 | KM-17 | Info | `KEY_REGISTRY` package type is reserved but not implemented. | Document |
-| KM-18 | Low | Acknowledgment results are not cross-checked against the original package's events. | Harden |
+| KM-18 | Resolved | Acknowledgment event ids now cross-checked against the original package's recorded events. | No (fixed in `060948a`) |
 | KM-19 | Low | Private-key export and identity-overwrite APIs are available to future callers. | Harden/document |
 | KM-20 | Info | No published canonical-JSON test vectors for independent implementations. | Document |
 
-KM-05 is retained for traceability and marked resolved at the review baseline.
-Every other finding remains open unless the reviewer records a different
-disposition in section 13.
+KM-01, KM-05, KM-07, KM-09, KM-12, and KM-18 are retained for traceability
+and marked resolved. Every other finding remains open unless the reviewer
+records a different disposition in section 13.
 
 ### KM-01 — Public identity bundles are unauthenticated
 
@@ -519,6 +546,17 @@ record the verified values in the pilot log, and only then run `register`.
 Consider adding a `fingerprint` command that prints a short, human-checkable
 digest, and a signed bundle in a later version. A self-signature alone does not
 prove authenticity; the second-channel comparison is the essential control.
+
+Resolution in `060948a`: `fingerprintPublicIdentity` computes SHA-256 over the
+canonical public identity fields and both public keys in key-id order,
+excluding all private material. It returns the installation profile, both key
+ids with their full public keys, the 64-hex full digest, and a grouped 32-hex
+display value. `sync-exchange fingerprint [--identity <file>]` fingerprints the
+local identity or a supplied public bundle. The pilot runbook now requires
+comparing the fingerprint, installation profile, both key ids, and full public
+keys over a second channel and recording the verified values before
+`register`. This closes the tooling and procedure gap; the trust decision still
+rests on that human comparison, and no signed bundle was added in v1.
 
 ### KM-02 — No private-key backup, export, or recovery procedure
 
@@ -621,6 +659,19 @@ Recommendation: add `revoked_by` or, preferably, an append-only
 timestamp, reason, and old/new values. Keep the registry as the current-state
 projection. Verify that no update path can silently reactivate a revoked key.
 
+Resolution in `060948a`: the schema adds the additive `sync_key_events` table
+with `id`, `key_id`, `event_type` (`REGISTERED`/`REVOKED`), `actor_user_id`,
+`occurred_at`, `reason`, `old_values`, `new_values`, and `created_at`, plus
+key/type indexes. `sync-key-registry-db.js` appends a `REGISTERED` row on
+actual insertion and a `REVOKED` row on actual revocation with old/new
+snapshots and the actor id. `revokeKey` accepts optional integer `revokedBy`
+(>= 1); it remains idempotent and preserves the first revocation reason.
+Idempotent re-registration, conflicting registration, repeated revocation, and
+attempts to reactivate a revoked key append no event, and no reactivation path
+exists. `loadKeyEvents` provides read-only access. Schema and registry-DB tests
+cover the table constraints, indexes, append-only accumulation, and
+no-event cases.
+
 ### KM-08 — Passphrase policy and parameters need review
 
 The fallback uses scrypt N=32768, r=8, p=1 (about 32 MiB of memory), a 12-character
@@ -648,6 +699,15 @@ Recommendation: centralize the backend policy in one function and use it for
 both create and load paths. Document platform behavior and test the Linux
 fallback path. On Windows, note that file mode bits do not enforce ACLs; the
 identity file relies on the user profile ACL and `safeStorage`.
+
+Resolution in `060948a`: `safeStorageAvailable` in `sync-installation.js` is
+now the single policy used by create, load, bootstrap, and CLI. It requires
+`isEncryptionAvailable() === true`, the encrypt/decrypt methods, and rejects
+the Linux `basic_text` backend when the backend is queryable. The duplicate
+check in `sync-installation-bootstrap.js` was removed. Tests cover unavailable
+backends, `basic_text` rejection, and the passphrase fallback. On Windows, file
+mode bits do not enforce ACLs; the identity file relies on the user profile
+ACL and `safeStorage`.
 
 ### KM-10 — Sender role/package-type binding is implicit
 
@@ -686,6 +746,15 @@ which reduces the attack surface.
 Recommendation: assert that the shared secret is not all zeros before HKDF, and
 validate registered X25519 public keys at registration. Add a test with a
 known low-order point if the runtime allows it.
+
+Resolution in `060948a`: `sync-envelope.js` carries the seven canonical
+low-order X25519 encodings, masks bit 255 before comparison, rejects low-order
+keys in envelope public-key parsing, and asserts the derived shared secret is
+32 bytes and not all zeros before HKDF. `sync-key-registry.js` rejects
+low-order X25519 keys during normalization and recipient registration
+evaluation. Tests cover all seven canonical points, a bit-255-set encoding,
+near-miss non-low-order points, the all-zero secret guard, and confirm normal
+keys remain accepted.
 
 ### KM-13 — No secure-memory zeroization
 
@@ -753,6 +822,16 @@ Recommendation: cross-check result event ids against the original package's
 `sync_inbox` before counting them. Keep unknown ids as a rejected
 acknowledgment or a review conflict.
 
+Resolution in `060948a`: `importAcknowledgment` now loads the event ids
+recorded for the original package from `sync_outbox` or `sync_inbox` (the
+original sender records its events in `sync_outbox`), rejects an empty
+recorded set, and requires the acknowledgment result event ids to match that
+set exactly before summarizing or changing status. Unknown, foreign-package,
+and omitted ids fail closed and leave the package `SENT` and unacknowledged;
+re-import idempotency is preserved. Direct DB tests in
+`test-sync-acknowledgment.js --db` and end-to-end negative checks in
+`test-sync-outbound.js --db` cover the rejection cases and successful closure.
+
 ### KM-19 — Private-key export and overwrite APIs are available
 
 `exportKeyBundle` returns private JWKs as a JSON string, and
@@ -780,24 +859,24 @@ test vectors as part of the review package.
 
 | Finding | Test-data pilot | Real member/financial data |
 |---|---|---|
-| KM-01 | Acceptable only if the operator performs and records a second-channel key-id comparison before registration. | Must be a mandatory, audited procedure; consider a fingerprint command. |
+| KM-01 | Fixed in `060948a` and the runbook: fingerprint the bundle and verify the fingerprint, profile, key ids, and full public keys over a second channel before registration. | Fixed; reviewer to confirm the second-channel ceremony is sufficient. |
 | KM-02 | Acceptable for test data if the identity file is backed up or the pilot can be re-provisioned. | Blocking; owner and branch recovery must be tested. |
 | KM-03 | Acceptable for a short pilot if no rotation or compromise occurs. | Blocking; rotation must be operable and rehearsed. |
 | KM-04 | Acceptable only if a stop condition and manual revocation path are written down. | Blocking; revocation must be owner-controlled and distributed. |
 | KM-05 | Fixed in `db603ed`; packaging refuses an unregistered recipient. | Fixed; no remaining action. |
 | KM-06 | Not critical for disposable test data. | Blocking; retention and key destruction must be decided. |
-| KM-07 | Record key ids and registrations in the pilot log. | Should be fixed before real data. |
+| KM-07 | Fixed in `060948a`: key registrations and revocations append to `sync_key_events`; record key ids in the pilot log. | Fixed; no remaining action. |
 | KM-08 | Use a dedicated shell and do not reuse a production passphrase. | Reviewer decision; strengthen if needed. |
-| KM-09 | Verify the backend on the pilot machines. | Fix before real data. |
+| KM-09 | Fixed in `060948a`: one `safeStorage` policy rejects unavailable and `basic_text` backends; verify the backend on the pilot machines. | Fixed; no remaining action. |
 | KM-10 | Keep each registry limited to the intended peer. | Fix or document the trust assumption before real data. |
 | KM-11 | Restore test databases as a rehearsal. | Document the restore procedure. |
-| KM-12 | Low risk in the pilot. | Harden before real data. |
+| KM-12 | Fixed in `060948a`: low-order X25519 keys and all-zero shared secrets are rejected. | Fixed; no remaining action. |
 | KM-13 | Accept for test data. | Accept or mitigate explicitly. |
 | KM-14 | Document the envelope-only authentication rule. | Document and plan a v2 codec if needed. |
 | KM-15 | Accept for test data. | Accept or use generic file names. |
 | KM-16 | Accept for test data. | Owner decision; consider hardware-backed keys. |
 | KM-17 | Document that key distribution is manual. | Same. |
-| KM-18 | Low impact on test data. | Harden before relying on acknowledgment counts. |
+| KM-18 | Fixed in `060948a`: acknowledgment event ids must match the original package's recorded events. | Fixed; no remaining action. |
 | KM-19 | Keep private keys off the preload surface. | Harden and regression-test. |
 | KM-20 | Not required for the pilot. | Publish before independent implementations. |
 
@@ -845,21 +924,42 @@ real-data gate; the review decision and the blocking findings do.
 ## 11. Proposed operator procedures for review
 
 These procedures are drafts. Items marked **not yet implemented** require code
-or tooling before they can be used.
+or tooling before they can be used. The initial fingerprint exchange (11.1) and
+the recipient-registration checks in 11.2 are implemented; recovery, rotation,
+and an operator revocation command are still not implemented.
 
 ### 11.1 Initial public identity exchange
 
 1. On each installation, run `npm run sync:exchange -- identity`.
-2. Read the `installationId`, `branchId`, `deviceId`, and both `keyId` values
-   from the bundle.
-3. Compare those values with the other installation over a second channel
-   (in person, phone, or a separately authenticated message). Do not rely only
-   on the file path or the email that carried it.
-4. Record the verified values, date, operator, and bundle SHA-256 in the pilot
-   log.
+2. Run the fingerprint command on the exported bundle (or on the live local
+   identity) and confirm both identify the same installation:
+
+   ```powershell
+   npm run sync:exchange -- fingerprint --identity C:\path\to\owner-public-identity.json
+   ```
+
+   Without `--identity`, `fingerprint` reads this installation's local
+   identity. The output includes `installationId`, `branchCode`, `deviceId`,
+   both key ids with full public keys, and the SHA-256 fingerprint as a full
+   64-hex digest and a grouped 32-hex display value.
+3. Compare the fingerprint display, installation profile, both key ids, and both
+   full public keys with the other installation over a second channel (in
+   person, phone, or a separately authenticated message). Do not rely only on
+   the file path or the email that carried it. A mismatch stops provisioning.
+4. Record the verified fingerprint digest/display, key ids, installation id,
+   branch, device, bundle SHA-256, date, and both operators in the pilot log.
+   Do this before `register`.
 5. On each side, run `npm run sync:exchange -- register --identity <bundle>`.
-6. Re-run `register` once to confirm idempotence, and run `status` to confirm
-   the installation profile and `syncEnabled: false`.
+   Registration must refuse a conflicting key under an existing key id and
+   append one `REGISTERED` event per inserted key to `sync_key_events`.
+6. Re-run `register` once to confirm idempotence: no second registry row and no
+   additional `sync_key_events` row. Run `status` to confirm the installation
+   profile and `syncEnabled: false`, and check the key audit trail:
+
+   ```sql
+   SELECT key_id, event_type, actor_user_id, occurred_at, reason
+     FROM sync_key_events ORDER BY id;
+   ```
 
 ### 11.2 Package exchange
 
@@ -884,7 +984,8 @@ or tooling before they can be used.
 2. Record the evidence: key id, installation id, package ids, timestamps, and
    any anomalous files.
 3. On the owner, revoke the affected key with a reason and timestamp; record
-   who authorized the revocation.
+   who authorized the revocation as the `revokedBy` actor id so it appears in
+   `sync_key_events`.
 4. Notify every peer through a second channel; each peer must update its local
    registry and verify that the key is no longer `ACTIVE`.
 5. Re-provision or rotate the affected installation under the approved
@@ -917,26 +1018,43 @@ or tooling before they can be used.
 5. Mark the old keys `EXPIRED` or set `validUntil` after the overlap window.
 6. Retain the old private keys for the package-retention period, or complete an
    approved re-encryption/export.
-7. Record the rotation in the key audit log.
+7. Record the rotation in the key audit log. The v1 event table currently
+   supports `REGISTERED` and `REVOKED`; rotation-event support must be added
+   with the rotation implementation.
 
 ## 12. Verification evidence
 
 Environment: Windows, Node v26.7.0, npm 12.0.2, Electron 43.7.7, PostgreSQL
-17.11. All commands were run on 2026-12-15 against baseline
-`db603ed89dad529b3a1190a05892bcc115903269` with `sync.enabled = false`.
+17.11. All commands were run on 2026-12-15 against hardening commit
+`060948acfc728939d4e8e380fd5e2107a9153ea1` (on baseline
+`db603ed89dad529b3a1190a05892bcc115903269`) with `sync.enabled = false`. The
+new `sync_key_events` table was created and exercised on the disposable test
+databases; production has not yet had this additive schema change applied.
 
 | Suite | Checks | Result | Notes |
 |---|---:|---|---|
-| `npm run test:sync-envelope` | 62 | PASS | Signature, digest, tamper, wrong recipient, size caps, header validation, inner-package binding, no Electron/DB dependency. |
-| `npm run test:sync-installation` | 101 | PASS | Key generation, public bundle, safeStorage fake, passphrase round-trip, wrong passphrase, tamper, no-overwrite, file permissions, no Electron/DB dependency. |
-| `npm run test:sync-key-registry` | 62 | PASS | Key-id binding, trust reasons, status/validity/branch/installation checks, recipient selection, ambiguity rejection, and recipient-registration policy. |
-| `npm run test:sync-key-registry-db` | 39 | PASS | Idempotent registration, conflict rejection, revocation, filters, no private-key column; disposable `goldenhope_sync_key_registry_test`. |
+| `npm run test:sync-envelope` | 75 | PASS | Signature, digest, tamper, wrong recipient, size caps, header validation, inner-package binding, low-order/all-zero X25519 rejection, no Electron/DB dependency. |
+| `npm run test:sync-installation` | 119 | PASS | Key generation, public bundle, fingerprint digest/display, safeStorage fake and backend policy, passphrase round-trip, wrong passphrase, tamper, no-overwrite, file permissions, no Electron/DB dependency. |
+| `npm run test:sync-installation-bootstrap` | 62 | PASS | Provision one-shot, existing identity, profile mismatch, passphrase/safeStorage states including `basic_text` rejection, no key replacement. |
+| `npm run test:sync-key-registry` | 66 | PASS | Key-id binding, trust reasons, status/validity/branch/installation checks, low-order rejection, recipient selection, ambiguity rejection, recipient-registration policy. |
+| `npm run test:sync-key-registry-db` | 52 | PASS | Idempotent registration, conflict rejection, revocation and `revokedBy`, append-only `sync_key_events`, filters, no private-key column; disposable `goldenhope_sync_key_registry_test`. |
 | `npm run test:sync-package` | 65 | PASS | Stable JSON, digest, manifest/event validation, semver, sizes, chunking, duplicates, acknowledgment codec. |
 | `npm run test:sync-import` | 41 | PASS | Sender trust, recipient scope, provenance, package types, dependency cycles, unsupported versions. |
-| `npm run test:sync-installation-bootstrap` | 60 | PASS | Provision one-shot, existing identity, profile mismatch, passphrase/safeStorage states, no key replacement. |
-| `npm run test:sync-outbound -- --db` | 108 | PASS | Two disposable installations, envelope round-trip, wrong recipient, unregistered-recipient refusal with outbox rollback, owner/branch routing, six-event pilot set, acknowledgment closure. |
+| `npm run test:sync-schema -- --db` | 35 | PASS | All schema tables including `sync_key_events`, constraints, indexes, and status integration on a disposable database. |
+| `npm run test:sync-acknowledgment -- --db` | 35 | PASS | Acknowledgment construction/idempotency plus KM-18 event-id cross-check rejection and closure against the original package. |
+| `npm run test:sync-outbound -- --db` | 116 | PASS | Two disposable installations, envelope round-trip, wrong recipient, unregistered-recipient refusal with outbox rollback, owner/branch routing, six-event pilot set, acknowledgment closure and negative checks, fingerprint command presence. |
+| `npm run test:sync-applier -- --db` | 87 | PASS | Transactional apply, savepoints, idempotency, dry run, append-only and conflict behavior. |
+| `npm run test:sync-backfill -- --db` | 31 | PASS | UUID backfill, idempotence, crosswalk validation, orphan detection. |
+| `npm run test:sync-conflicts -- --db` | 39 | PASS | Conflict creation, storage, review validation, filters. |
+| `npm run test:sync-delete -- --db` | 45 | PASS | Outbox-aware delete gate, pending cancellation, aggregate/exported protection, restore. |
+| `npm run test:sync-events -- --db` | 36 | PASS | Outbox event recording, ordering, defaults, origin and status persistence. |
+| `npm run test:sync-numbering -- --db` | 44 | PASS | Branch-aware AF/remittance numbering, legacy preservation, concurrency, rollback reuse. |
+| `npm run test:sync-provision-branch -- --db` | 22 | PASS | Guarded KAT profile provisioning, owner-database refusal, device/branch/owner-bundle checks. |
+| `npm run test:sync-staging -- --db` | 37 | PASS | Staging idempotence, provenance conflict, inbox validation, business tables untouched. |
+| `npm run test:sync-write -- --db` | 116 | PASS | Transactional outbox writes, payload projection, aggregate/renewal ordering, rollback and profile-skip behavior. |
+| `npm run test:installation-mode -- --db` | 37 | PASS | Installation-mode branch cutoff, Main Office legacy behavior, branch-scoped access. |
 | `npm run test:electron-smoke` | 36 | PASS | Real IPC handlers on a disposable KAT database; Admin/Encoder permissions, numbering, outbox order; no production database or userData. |
-| **Total** | **574** | **PASS** | 538 sync checks + 36 Electron smoke checks. |
+| **Total** | **1,196** | **PASS** | 1,160 sync/installation checks + 36 Electron smoke checks. |
 
 These tests demonstrate functional behavior and adversarial cases in the
 implemented code. They do not replace an independent review of the
@@ -1045,3 +1163,4 @@ Reviewer signature: ______________________________  Date: ______________
 |---|---|---|---|
 | 1.0 | 2026-12-15 | OpenCode | Initial review packet prepared at baseline `2ddc760`; review pending. |
 | 1.1 | 2026-12-15 | OpenCode | KM-05 closed in `db603ed`: packaging now requires an `ACTIVE`, registry-bound recipient encryption key. Evidence refreshed to 574 checks. |
+| 1.2 | 2026-12-15 | OpenCode | Hardening pass `060948a`: KM-01 fingerprint command and runbook procedure; KM-07 append-only `sync_key_events` and revoker tracking; KM-09 centralized `safeStorage` policy; KM-12 low-order/all-zero X25519 checks; KM-18 acknowledgment event-id cross-check. Evidence refreshed to 1,196 checks. |

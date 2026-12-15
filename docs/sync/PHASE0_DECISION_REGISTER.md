@@ -126,14 +126,14 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 - An `ACKNOWLEDGMENT` package carries the v1 acknowledgment document in an optional manifest field named `acknowledgment`. It carries zero business events; `originalPackageId` and `acknowledgment.originalPackageId` must match. Business packages cannot carry an acknowledgment document.
 - `createAcknowledgmentPackage()` requires the original package to be locally recorded as inbound, already `ACKED`, and acknowledged by the same acknowledgment id. It resolves the recipient from the original package's sender and refuses to package the same acknowledgment twice.
 - The return package is recorded as an outbound `CREATED` row with `record_count = 0` and the acknowledgment id in `ack_event_id`. `markPackageSent()` moves it to `SENT` after the file is written, exactly like a business package.
-- `importAcknowledgment()` requires the return package to be staged first. It verifies that the acknowledgment was produced by the installation and branch the original package was sent to, marks the original outbound package `ACKED`, and moves its packaged/sent outbox rows to `ACKED` in the same transaction.
+- `importAcknowledgment()` requires the return package to be staged first. It verifies that the acknowledgment was produced by the installation and branch the original package was sent to, cross-checks every acknowledgment result event id against the event ids recorded for the original package in `sync_outbox`/`sync_inbox` (unknown, foreign, missing, or empty sets fail closed), marks the original outbound package `ACKED`, and moves its packaged/sent outbox rows to `ACKED` in the same transaction.
 - The acknowledgment summary is stored in `sync_acknowledgments` under the same acknowledgment id on both installations. Re-importing the same acknowledgment is idempotent; a different acknowledgment for an already acknowledged package is rejected.
 - The acknowledgment return path does not enable `sync.enabled` and is not wired into `main.js`.
 
 ### Manual exchange CLI
 
 - `scripts/sync-exchange.js` (`npm run sync:exchange -- <command>`) is the gated operator tool for the pilot. It runs under Electron so it can load the installation identity from `safeStorage`, with the passphrase fallback.
-- `status` is read-only. `export` packages pending outbox rows and writes the `.ghsync` file inside the packaging transaction, then marks it `SENT`; a failed write leaves the events pending. `ack` rebuilds the stored acknowledgment and packages its return the same way. `identity` writes the local public identity bundle (public keys only) for out-of-band sharing. `register` trusts a peer's public bundle idempotently and rejects conflicting keys. `import` only parses and plans unless `--apply` is supplied, then stages and applies the package.
+- `status` is read-only. `export` packages pending outbox rows and writes the `.ghsync` file inside the packaging transaction, then marks it `SENT`; a failed write leaves the events pending. `ack` rebuilds the stored acknowledgment and packages its return the same way. `identity` writes the local public identity bundle (public keys only) for out-of-band sharing. `fingerprint [--identity <file>]` prints the SHA-256 public-identity fingerprint plus the installation profile and both key ids/full public keys for second-channel verification before registration. `register` trusts a peer's public bundle idempotently, records `REGISTERED` key audit events, and rejects conflicting keys. `import` only parses and plans unless `--apply` is supplied, then stages and applies the package.
 - The CLI refuses to run while `sync.enabled` is true. It never acknowledges a business package automatically; the operator runs `ack` after reviewing the applied result. Envelope files are written with owner-only permissions.
 
 ### Transactional outbox writes
@@ -162,7 +162,7 @@ The owner private identity remains only in `C:\Users\Hp\AppData\Roaming\goldenho
 
 - Package and acknowledgment retention target: **5 years**.
 - Soft-delete tombstones are retained; financial history is never physically deleted by synchronization.
-- Conflict decisions, key approvals, and revocations are append-only audit records.
+- Conflict decisions, key approvals, and revocations are append-only audit records. Key registration and revocation append to the `sync_key_events` table with actor, timestamp, reason, and old/new snapshots.
 - Existing application audit and change logs are left unchanged.
 
 ## 7. Phase 0 migration record
@@ -207,6 +207,7 @@ Backfill validation: every synchronized table reports 100% UUIDs, zero duplicate
 11. `notifications:checkRenewals` can heal `members.renewal_date` and change `member_status` directly without an outbox event. Wire it through the writer or stop using it once real exchange starts.
 12. Startup repair migrations can write synchronized rows outside the outbox: `cleanupDraftRemittances` hard-deletes placeholder remittances (bypassing the delete gate), `fixCommissionValues` and `fixOrphanCommissions` rewrite details and commissions, and `reconcileMemberAddresses` clears dangling member addresses. They are idempotent on a consistent database, but before real exchange decide whether to disable them when the sync schema is enabled or route their changes through the writer.
 13. **Resolved 2026-12-14 — branch renewal cutoff.** The `remittance.Id >= 11` exclusion now applies only when the installation is the Main Office (`MO`) or has no complete sync profile. Branch installations use cutoff 0, so their first genuine post-registration payment writes the ledger row that locks MF; the 90-day initial-fee guard still excludes the registration fee. Implemented through `BusinessRules.renewalCutoffId` in `getMemberPaidThroughDate`, `handleMemberRenewal` (including the honorary ledger gate), and `backfillMemberRenewals`. Main Office history is unchanged: the 637 existing renewals and their ids are untouched. Covered by `scripts/test-installation-mode.js --db`, `scripts/test-business-rules.js`, and `scripts/test-mf-lock.js`.
+14. Apply the additive `sync_key_events` table (the ninth sync bookkeeping table) to production through the verified backup/rehearsal migration workflow before the pilot. The hardening pass verified it on disposable databases only; production has not yet received this schema change.
 
 Review packet prepared: `docs/sync/CRYPTO_KEY_MANAGEMENT_REVIEW.md` (2026-12-15,
 baseline `db603ed`). It records the design, key lifecycle, threat model,
@@ -214,5 +215,14 @@ self-identified findings KM-01 through KM-20, and a reviewer sign-off block.
 KM-05 (recipient registry enforcement) is fixed in the same baseline; packaging
 now refuses an unregistered or inactive recipient encryption key. Preparing the
 packet does not satisfy item 4; the qualified review remains open.
+
+Hardening pass `060948a` resolved KM-01 (fingerprint command and mandatory
+second-channel verification in the runbook), KM-07 (append-only `sync_key_events`
+audit log and `revokedBy` tracking), KM-09 (centralized `safeStorage` policy
+rejecting `basic_text`), KM-12 (low-order X25519 and all-zero shared-secret
+rejection), and KM-18 (acknowledgment event-id cross-check against the original
+package). Packet revision 1.2 records the resolutions and refreshed evidence:
+1,196 passing checks. The remaining findings and the qualified review gate are
+unchanged.
 
 The owner key registered in this phase is suitable for controlled pilot testing. It is not a substitute for the security review required before exchanging real member or financial data.
