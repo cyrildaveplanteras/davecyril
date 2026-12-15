@@ -14,7 +14,10 @@
 // Nothing here touches the database, Electron, or the filesystem. The
 // sync_key_registry table is read/written by later, review-gated phases.
 
-const { keyIdFromPublicKey } = require('./sync-envelope');
+const {
+  keyIdFromPublicKey,
+  isLowOrderX25519PublicKey,
+} = require('./sync-envelope');
 
 const KEY_PURPOSES = ['SIGNING', 'ENCRYPTION'];
 const KEY_STATUSES = ['PENDING', 'ACTIVE', 'EXPIRED', 'REVOKED'];
@@ -149,6 +152,9 @@ function normalizePublicKey(value, algorithm, name) {
     if (raw.length !== 32) throw new Error(`${name} must decode to 32 bytes.`);
   } else {
     throw new Error(`${name} must be base64 text or an OKP JWK.`);
+  }
+  if (algorithm === 'X25519' && isLowOrderX25519PublicKey(raw)) {
+    throw new Error(`${name} is a low-order X25519 public key.`);
   }
   return raw.toString('base64');
 }
@@ -379,6 +385,9 @@ function evaluateRecipientRegistration(registry, recipient, options = {}) {
   const rawPublicKey = Buffer.from(recipient.publicKey.x, 'base64url');
   if (rawPublicKey.length !== 32 || rawPublicKey.toString('base64url') !== recipient.publicKey.x) {
     throw new Error('recipient.publicKey.x must decode to 32 bytes of canonical base64url.');
+  }
+  if (isLowOrderX25519PublicKey(rawPublicKey)) {
+    throw new Error('recipient.publicKey.x is a low-order X25519 public key.');
   }
   if (keyIdFromPublicKey(recipient.publicKey) !== recipient.encryptionKeyId) {
     throw new Error('recipient.encryptionKeyId does not match its public key.');

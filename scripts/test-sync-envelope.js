@@ -218,6 +218,67 @@ rejects('a different expected sender key is rejected', () => env.unwrapPackage(w
 }));
 rejects('a missing recipient private key is rejected', () => env.unwrapPackage(wrapped.envelope, {}));
 
+console.log('\n[X25519 low-order and all-zero checks]');
+const lowOrderHex = [
+  '0000000000000000000000000000000000000000000000000000000000000000',
+  '0100000000000000000000000000000000000000000000000000000000000000',
+  'e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800',
+  '5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157',
+  'ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+  'edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+  'eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+];
+check('seven canonical low-order X25519 points are defined',
+  env.X25519_LOW_ORDER_POINTS.length === 7);
+check('every canonical low-order point is detected',
+  lowOrderHex.every((hex) => env.isLowOrderX25519PublicKey(Buffer.from(hex, 'hex'))));
+const highBitLowOrder = Buffer.from(lowOrderHex[2], 'hex');
+highBitLowOrder[31] |= 0x80;
+check('a bit-255-set encoding of a low-order point is detected',
+  env.isLowOrderX25519PublicKey(highBitLowOrder));
+check('non-low-order near-miss encodings are not flagged', [
+  'cdeb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880',
+  '0deb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800',
+].every((hex) => !env.isLowOrderX25519PublicKey(Buffer.from(hex, 'hex'))));
+check('a normal X25519 public key is not flagged',
+  !env.isLowOrderX25519PublicKey(Buffer.from(recipient.encryption.publicKey.x, 'base64url')));
+const lowOrderJwk = {
+  kty: 'OKP',
+  crv: 'X25519',
+  x: Buffer.alloc(32, 0).toString('base64url'),
+};
+rejects('key id derivation rejects a low-order X25519 public key',
+  () => env.keyIdFromPublicKey(lowOrderJwk));
+rejects('wrapping for a low-order recipient key is rejected', () => env.wrapPackage({
+  innerPayload: inner.payload,
+  sender: sender.signing,
+  recipient: { keyId: recipient.encryption.keyId, publicKey: lowOrderJwk },
+}));
+const lowOrderHeader = clone(parts.header);
+lowOrderHeader.ephemeralPublicKey = Buffer.alloc(32, 0).toString('base64');
+rejects('a header with a low-order ephemeral key is rejected',
+  () => env.validateHeader(lowOrderHeader));
+rejects('an all-zero shared secret is rejected',
+  () => env.assertNonZeroSharedSecret(Buffer.alloc(32, 0)));
+check('a non-zero shared secret is accepted',
+  env.assertNonZeroSharedSecret(Buffer.from([1, ...Buffer.alloc(31, 0)])).length === 32);
+rejects('a short shared secret is rejected',
+  () => env.assertNonZeroSharedSecret(Buffer.alloc(31, 1)));
+const originalDiffieHellman = crypto.diffieHellman;
+crypto.diffieHellman = () => Buffer.alloc(32, 0);
+try {
+  rejects('wrapping fails closed if X25519 yields an all-zero secret', () => env.wrapPackage({
+    innerPayload: inner.payload,
+    sender: sender.signing,
+    recipient: recipient.encryption,
+  }));
+  rejects('unwrapping fails closed if X25519 yields an all-zero secret', () => env.unwrapPackage(wrapped.envelope, {
+    recipientPrivateKey: recipient.encryption.privateKey,
+  }));
+} finally {
+  crypto.diffieHellman = originalDiffieHellman;
+}
+
 console.log('\n[container tamper detection]');
 const badMagic = Buffer.from(wrapped.envelope);
 badMagic[0] = 0x58;

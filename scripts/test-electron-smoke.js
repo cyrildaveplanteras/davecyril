@@ -64,6 +64,7 @@ async function resetData() {
     'sync_packages',
     'sync_counters',
     'sync_id_crosswalk',
+    'sync_key_events',
     'sync_key_registry',
     'notifications',
     'membership_audit_log',

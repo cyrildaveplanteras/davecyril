@@ -39,8 +39,8 @@ const PASSPHRASE = 'correct horse battery staple';
 const INSTALLATION_ID = '406bdfc9-dbaa-4c97-a396-12cbd4eb3381';
 const OTHER_ID = '11111111-2222-4333-8444-555555555555';
 
-function fakeSafeStorage({ available = true } = {}) {
-  return {
+function fakeSafeStorage({ available = true, backend } = {}) {
+  const adapter = {
     isEncryptionAvailable: () => available,
     encryptString: (text) => Buffer.from(`FAKE:${Buffer.from(text, 'utf8').toString('base64')}`, 'utf8'),
     decryptString: (buffer) => {
@@ -49,6 +49,8 @@ function fakeSafeStorage({ available = true } = {}) {
       return Buffer.from(raw.slice(5), 'base64').toString('utf8');
     },
   };
+  if (backend != null) adapter.getSelectedStorageBackend = () => backend;
+  return adapter;
 }
 
 function makePool(state) {
@@ -350,6 +352,26 @@ function cleanup(ctx) {
       });
       check('the insecure Linux basic_text backend is treated as unavailable',
         basic.status === 'safe-storage-unavailable');
+    } finally { cleanup(ctx); }
+  }
+
+  {
+    const ctx = fresh({
+      settings: profileSettings(),
+      safeStorage: fakeSafeStorage({ backend: 'basic_text' }),
+    });
+    try {
+      const created = await bootstrap.bootstrapSyncInstallation({
+        pool: ctx.pool,
+        userDataPath: ctx.root,
+        safeStorage: ctx.safeStorage,
+        passphrase: PASSPHRASE,
+      });
+      check('the insecure Linux basic_text backend falls back to passphrase protection',
+        created.ok === true && created.status === 'created' && created.protection === 'passphrase',
+        created);
+      check('the fallback file is passphrase-protected',
+        JSON.parse(fs.readFileSync(ctx.filePath, 'utf8')).protection === 'passphrase');
     } finally { cleanup(ctx); }
   }
 

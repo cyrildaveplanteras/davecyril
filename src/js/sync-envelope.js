@@ -45,6 +45,20 @@ const WRAPPED_KEY_BYTES = AES_KEY_BYTES + GCM_TAG_BYTES;
 const ED25519_PUBLIC_BYTES = 32;
 const ED25519_SIGNATURE_BYTES = 64;
 const X25519_PUBLIC_BYTES = 32;
+// Curve25519 low-order points (order dividing 8). Agreement with any of these
+// yields an all-zero shared secret for every private key. RFC 7748 masks bit
+// 255 on input, so the high-bit-set encodings of these points are covered by
+// masking the candidate key before comparison.
+const X25519_LOW_ORDER_HEX = [
+  '0000000000000000000000000000000000000000000000000000000000000000',
+  '0100000000000000000000000000000000000000000000000000000000000000',
+  'e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800',
+  '5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157',
+  'ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+  'edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+  'eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+];
+const X25519_LOW_ORDER_POINTS = X25519_LOW_ORDER_HEX.map((hex) => Buffer.from(hex, 'hex'));
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_UTC_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
@@ -141,6 +155,37 @@ function sha256Buffer(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
+function isLowOrderX25519PublicKey(raw) {
+  const bytes = Buffer.from(raw);
+  if (bytes.length !== X25519_PUBLIC_BYTES) return false;
+  const masked = Buffer.from(bytes);
+  masked[bytes.length - 1] &= 0x7f;
+  return X25519_LOW_ORDER_POINTS.some((point) => point.equals(masked));
+}
+
+function assertNotLowOrderX25519(raw, name) {
+  if (isLowOrderX25519PublicKey(raw)) {
+    throw new Error(`${name} is a low-order X25519 public key.`);
+  }
+}
+
+function assertNonZeroSharedSecret(sharedSecret, context = 'X25519 key agreement') {
+  if (!Buffer.isBuffer(sharedSecret) || sharedSecret.length !== X25519_PUBLIC_BYTES) {
+    throw new Error(`${context}: the X25519 shared secret must be a 32-byte Buffer.`);
+  }
+  let nonzero = false;
+  for (const byte of sharedSecret) {
+    if (byte !== 0) {
+      nonzero = true;
+      break;
+    }
+  }
+  if (!nonzero) {
+    throw new Error(`${context}: X25519 produced an all-zero shared secret.`);
+  }
+  return sharedSecret;
+}
+
 function assertEnvelopeSize(buffer) {
   const size = Buffer.isBuffer(buffer) ? buffer.length : Buffer.byteLength(String(buffer), 'utf8');
   if (size > MAX_ENVELOPE_BYTES) {
@@ -184,8 +229,9 @@ function jwkFromKey(value, expectedCrv, name) {
 
 function publicJwk(value, expectedCrv, name = `${expectedCrv} public key`) {
   const jwk = jwkFromKey(value, expectedCrv, name);
-  const x = rawBase64Url(jwk.x, name).toString('base64url');
-  return { kty: 'OKP', crv: expectedCrv, x };
+  const raw = rawBase64Url(jwk.x, name);
+  if (expectedCrv === 'X25519') assertNotLowOrderX25519(raw, name);
+  return { kty: 'OKP', crv: expectedCrv, x: raw.toString('base64url') };
 }
 
 function privateJwk(value, expectedCrv, name = `${expectedCrv} private key`) {
@@ -214,6 +260,7 @@ function keyIdFromPublicKey(value) {
 
 function publicKeyFromRawBase64(value, crv, name) {
   const raw = assertBase64Field(value, name, 32);
+  if (crv === 'X25519') assertNotLowOrderX25519(raw, name);
   return { kty: 'OKP', crv, x: raw.toString('base64url') };
 }
 
@@ -335,6 +382,7 @@ function gcmDecrypt(key, nonce, sealed, aad) {
 }
 
 function deriveKek(sharedSecret, wrapNonce, packageId, recipientKeyId) {
+  assertNonZeroSharedSecret(sharedSecret, 'Package key derivation');
   const info = Buffer.from(
     `GoldenHope package DEK wrap v1|${packageId}|${recipientKeyId}`,
     'utf8'
@@ -682,6 +730,9 @@ module.exports = {
   ED25519_PUBLIC_BYTES,
   ED25519_SIGNATURE_BYTES,
   X25519_PUBLIC_BYTES,
+  X25519_LOW_ORDER_POINTS,
+  isLowOrderX25519PublicKey,
+  assertNonZeroSharedSecret,
   keyIdFromPublicKey,
   generateInstallationKeys,
   exportKeyBundle,

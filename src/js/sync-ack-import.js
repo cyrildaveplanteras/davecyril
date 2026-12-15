@@ -135,8 +135,6 @@ async function importAcknowledgment(pool, options = {}) {
     throw new Error('The acknowledgment package is addressed to another branch.');
   }
 
-  const summary = summarize(acknowledgment.results);
-
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
@@ -195,6 +193,46 @@ async function importAcknowledgment(pool, options = {}) {
     ) {
       throw new Error('The original package was addressed to another branch.');
     }
+
+    // Cross-check the acknowledged event ids against the events actually
+    // recorded for the original package (outbox on the sending installation,
+    // inbox if the package was inbound). Unknown, foreign, or missing ids fail
+    // closed and leave the package unacknowledged.
+    const [outboxRows] = await conn.execute(
+      'SELECT event_id FROM sync_outbox WHERE package_id = ?',
+      [originalPackageId]
+    );
+    const [inboxRows] = await conn.execute(
+      'SELECT event_id FROM sync_inbox WHERE package_id = ?',
+      [originalPackageId]
+    );
+    const packageEventIds = new Set(
+      [...outboxRows, ...inboxRows].map((row) => String(row.event_id).toLowerCase())
+    );
+    if (packageEventIds.size === 0) {
+      throw new Error(
+        `Package ${originalPackageId} has no recorded events to acknowledge.`
+      );
+    }
+    const acknowledgedEventIds = acknowledgment.results
+      .map((result) => String(result.eventId).toLowerCase());
+    const unknownEventIds = acknowledgedEventIds
+      .filter((eventId) => !packageEventIds.has(eventId));
+    if (unknownEventIds.length > 0) {
+      throw new Error(
+        `Acknowledgment references event ids that are not part of package `
+        + `${originalPackageId}: ${unknownEventIds.join(', ')}.`
+      );
+    }
+    const missingEventIds = [...packageEventIds]
+      .filter((eventId) => !acknowledgedEventIds.includes(eventId));
+    if (missingEventIds.length > 0) {
+      throw new Error(
+        `Acknowledgment omits event ids from package ${originalPackageId}: `
+        + `${missingEventIds.join(', ')}.`
+      );
+    }
+    const summary = summarize(acknowledgment.results);
 
     let alreadyImported = false;
     if (original.ack_event_id != null) {

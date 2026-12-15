@@ -9,6 +9,11 @@
 //   - a revoked key is never silently reactivated;
 //   - no row is ever deleted.
 //
+// sync_key_registry is the current-state projection. Every new registration
+// and every revocation appends a row to the append-only sync_key_events audit
+// log with the actor, timestamp, reason, and old/new values. Idempotent
+// re-registration or repeated revocation does not append a duplicate event.
+//
 // Revocation is an owner-only action. Callers must enforce the existing Admin
 // guard before invoking revokeKey(); this module does not know about users.
 //
@@ -85,6 +90,55 @@ function rowToEntry(row) {
     revokedAt: toIso(row.revoked_at, 'revoked_at'),
     revokedReason: row.revoked_reason,
   };
+}
+
+function isoOrNull(value, name) {
+  if (value == null || value === '') return null;
+  return value instanceof Date ? value.toISOString() : toIso(value, name);
+}
+
+function auditSnapshot(entry) {
+  return {
+    keyId: entry.keyId,
+    installationId: entry.installationId,
+    branchId: entry.branchId,
+    deviceId: entry.deviceId,
+    purpose: entry.purpose,
+    algorithm: entry.algorithm,
+    publicKey: entry.publicKey,
+    status: entry.status,
+    validFrom: isoOrNull(entry.validFrom, 'validFrom'),
+    validUntil: isoOrNull(entry.validUntil, 'validUntil'),
+    revokedAt: isoOrNull(entry.revokedAt, 'revokedAt'),
+    revokedReason: entry.revokedReason == null ? null : entry.revokedReason,
+  };
+}
+
+function parseJsonField(value, name) {
+  if (value == null) return null;
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch (_) {
+    throw new Error(`Stored ${name} is not valid JSON.`);
+  }
+}
+
+async function recordKeyEvent(conn, event) {
+  await conn.execute(
+    `INSERT INTO sync_key_events
+       (key_id, event_type, actor_user_id, occurred_at, reason, old_values, new_values)
+     VALUES (?,?,?,?,?,?::jsonb,?::jsonb)`,
+    [
+      event.keyId,
+      event.eventType,
+      event.actorUserId,
+      timestampParam(new Date(event.occurredAt)),
+      event.reason == null ? null : event.reason,
+      event.oldValues == null ? null : JSON.stringify(event.oldValues),
+      event.newValues == null ? null : JSON.stringify(event.newValues),
+    ]
+  );
 }
 
 function assertSameRegisteredKey(stored, expected) {
@@ -166,8 +220,20 @@ async function registerPublicKeys(pool, options = {}) {
       }
       const stored = rowToEntry(rows[0]);
       assertSameRegisteredKey(stored, entry);
-      if (result.affectedRows > 0) inserted.push(entry.keyId);
-      else existing.push(entry.keyId);
+      if (result.affectedRows > 0) {
+        inserted.push(entry.keyId);
+        await recordKeyEvent(conn, {
+          keyId: entry.keyId,
+          eventType: 'REGISTERED',
+          actorUserId: registeredBy,
+          occurredAt: new Date().toISOString(),
+          reason: null,
+          oldValues: null,
+          newValues: auditSnapshot(stored),
+        });
+      } else {
+        existing.push(entry.keyId);
+      }
     }
     await conn.commit();
   } catch (error) {
@@ -246,12 +312,22 @@ async function getRegistryKey(pool, keyId) {
 }
 
 async function revokeKey(pool, options = {}) {
-  assertOptions(options, ['keyId', 'reason', 'now'], 'options');
+  assertOptions(options, ['keyId', 'reason', 'now', 'revokedBy'], 'options');
   const keyId = assertKeyId(options.keyId);
   if (typeof options.reason !== 'string' || options.reason.length < 1 || options.reason.length > 500) {
     throw new Error('options.reason must be 1-500 characters.');
   }
-  const now = options.now == null ? null : timestampParam(new Date(toIso(options.now, 'options.now')));
+  let revokedBy = null;
+  if (options.revokedBy != null) {
+    revokedBy = Number(options.revokedBy);
+    if (!Number.isInteger(revokedBy) || revokedBy < 1) {
+      throw new Error('options.revokedBy must be an integer >= 1.');
+    }
+  }
+  const revokedAt = options.now == null
+    ? new Date()
+    : new Date(toIso(options.now, 'options.now'));
+  const now = timestampParam(revokedAt);
 
   const conn = await pool.getConnection();
   try {
@@ -266,28 +342,68 @@ async function revokeKey(pool, options = {}) {
       await conn.commit();
       return { revoked: false, alreadyRevoked: true, entry: normalizeRegistryEntry(current) };
     }
+    const oldValues = auditSnapshot(current);
 
     await conn.execute(
       `UPDATE sync_key_registry
        SET status = 'REVOKED',
-           revoked_at = COALESCE(?::timestamp, CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+           revoked_at = ?::timestamp,
            revoked_reason = ?,
-           updated_at = CURRENT_TIMESTAMP AT TIME ZONE 'UTC'
+           updated_at = ?::timestamp
        WHERE key_id = ?`,
-      [now, options.reason, keyId]
+      [now, options.reason, now, keyId]
     );
     const [after] = await conn.execute(
       `SELECT ${REGISTRY_COLUMNS} FROM sync_key_registry WHERE key_id = ?`,
       [keyId]
     );
+    const afterEntry = rowToEntry(after[0]);
+    await recordKeyEvent(conn, {
+      keyId,
+      eventType: 'REVOKED',
+      actorUserId: revokedBy,
+      occurredAt: revokedAt.toISOString(),
+      reason: options.reason,
+      oldValues,
+      newValues: auditSnapshot(afterEntry),
+    });
     await conn.commit();
-    return { revoked: true, alreadyRevoked: false, entry: normalizeRegistryEntry(rowToEntry(after[0])) };
+    return { revoked: true, alreadyRevoked: false, entry: normalizeRegistryEntry(afterEntry) };
   } catch (error) {
     try { await conn.rollback(); } catch (_) { /* ignore */ }
     throw error;
   } finally {
     conn.release();
   }
+}
+
+async function loadKeyEvents(pool, options = {}) {
+  assertOptions(options, ['keyId'], 'options');
+  const params = [];
+  const where = [];
+  if (options.keyId != null) {
+    where.push('key_id = ?');
+    params.push(assertKeyId(options.keyId));
+  }
+  const [rows] = await pool.execute(
+    `SELECT id, key_id, event_type, actor_user_id, occurred_at, reason,
+            old_values, new_values, created_at
+       FROM sync_key_events
+       ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
+       ORDER BY id ASC`,
+    params
+  );
+  return rows.map((row) => ({
+    id: Number(row.id),
+    keyId: row.key_id,
+    eventType: row.event_type,
+    actorUserId: row.actor_user_id == null ? null : Number(row.actor_user_id),
+    occurredAt: toIso(row.occurred_at, 'occurred_at'),
+    reason: row.reason == null ? null : row.reason,
+    oldValues: parseJsonField(row.old_values, 'old_values'),
+    newValues: parseJsonField(row.new_values, 'new_values'),
+    createdAt: toIso(row.created_at, 'created_at'),
+  }));
 }
 
 module.exports = {
@@ -297,4 +413,5 @@ module.exports = {
   loadRegistry,
   getRegistryKey,
   revokeKey,
+  loadKeyEvents,
 };

@@ -37,9 +37,10 @@ const WRONG_PASSPHRASE = 'wrong horse battery staple';
 const NOW = '2026-12-11T13:00:00.000Z';
 const INSTALLATION_ID = '406bdfc9-dbaa-4c97-a396-12cbd4eb3381';
 
-function fakeSafeStorage({ available = true } = {}) {
+function fakeSafeStorage({ available = true, backend = 'dpapi' } = {}) {
   return {
     isEncryptionAvailable: () => available,
+    getSelectedStorageBackend: () => backend,
     encryptString: (text) => Buffer.from(`FAKE:${Buffer.from(text, 'utf8').toString('base64')}`, 'utf8'),
     decryptString: (buffer) => {
       const raw = buffer.toString('utf8');
@@ -192,7 +193,71 @@ rejects('a public identity with a malformed installation id is rejected', () => 
   installationId: 'not-a-uuid',
 }));
 
+console.log('\n[public identity fingerprint]');
+const fingerprint = installation.fingerprintPublicIdentity(publicBundle);
+check('fingerprint digest is SHA-256 hex', /^[0-9a-f]{64}$/.test(fingerprint.digest), fingerprint.digest);
+check('fingerprint display is grouped, human-checkable hex',
+  /^[0-9A-F]{4}(?:-[0-9A-F]{4}){7}$/.test(fingerprint.display), fingerprint.display);
+check('fingerprint is identical for a bundle object and JSON text',
+  installation.fingerprintPublicIdentity(JSON.stringify(publicBundle)).digest === fingerprint.digest);
+check('fingerprint exposes both key ids and full public keys',
+  fingerprint.keys.length === 2 &&
+  fingerprint.keys.every((key) => typeof key.keyId === 'string'
+    && Buffer.from(key.publicKey, 'base64').length === 32));
+check('fingerprint contains no private key material',
+  !JSON.stringify(fingerprint).includes(identity.keys.signing.privateKey.d) &&
+  !JSON.stringify(fingerprint).includes(identity.keys.encryption.privateKey.d));
+check('fingerprint is independent of key order',
+  installation.fingerprintPublicIdentity({
+    ...publicBundle,
+    keys: [...publicBundle.keys].reverse(),
+  }).digest === fingerprint.digest);
+check('a different identity produces a different fingerprint',
+  installation.fingerprintPublicIdentity(
+    installation.exportPublicIdentity(generated)
+  ).digest !== fingerprint.digest);
+check('a changed profile field changes the fingerprint',
+  installation.fingerprintPublicIdentity({
+    ...publicBundle,
+    deviceId: 'OWNER-MO-02',
+  }).digest !== fingerprint.digest);
+rejects('a fingerprint cannot be computed from an invalid bundle',
+  () => installation.fingerprintPublicIdentity({ ...publicBundle, extra: true }));
+
 console.log('\n[safeStorage protection]');
+check('the centralized safeStorage policy accepts a healthy adapter',
+  installation.safeStorageAvailable(fakeSafeStorage()) === true);
+check('the centralized safeStorage policy rejects an unavailable adapter',
+  installation.safeStorageAvailable(fakeSafeStorage({ available: false })) === false);
+check('the centralized safeStorage policy rejects the Linux basic_text backend',
+  installation.safeStorageAvailable(fakeSafeStorage({ backend: 'basic_text' })) === false);
+check('the centralized safeStorage policy accepts a keyring backend',
+  installation.safeStorageAvailable(fakeSafeStorage({ backend: 'gnome_libsecret' })) === true);
+check('the centralized safeStorage policy accepts an adapter without a backend query', (() => {
+  const withoutBackend = fakeSafeStorage();
+  delete withoutBackend.getSelectedStorageBackend;
+  return installation.safeStorageAvailable(withoutBackend) === true;
+})());
+check('the centralized safeStorage policy rejects missing or throwing adapters',
+  installation.safeStorageAvailable(null) === false &&
+  installation.safeStorageAvailable({}) === false &&
+  installation.safeStorageAvailable({
+    isEncryptionAvailable: () => { throw new Error('unavailable'); },
+    encryptString: () => Buffer.from('x'),
+    decryptString: () => '',
+  }) === false);
+check('the basic_text backend falls back to passphrase protection', (() => {
+  const protectedValue = installation.protectInstallationIdentity(identity, {
+    safeStorage: fakeSafeStorage({ backend: 'basic_text' }),
+    passphrase: PASSPHRASE,
+  });
+  return protectedValue.protection === 'passphrase';
+})());
+rejects('protection refuses the basic_text backend without a passphrase',
+  () => installation.protectInstallationIdentity(identity, {
+    safeStorage: fakeSafeStorage({ backend: 'basic_text' }),
+  }));
+
 const safe = fakeSafeStorage();
 const safeEnvelope = installation.protectInstallationIdentity(identity, { safeStorage: safe });
 check('safeStorage protection mode is recorded', safeEnvelope.protection === 'safeStorage');
@@ -207,6 +272,10 @@ rejects('safeStorage decryption without an adapter is rejected',
   () => installation.unprotectInstallationIdentity(safeEnvelope, {}));
 rejects('safeStorage decryption with an unavailable adapter is rejected',
   () => installation.unprotectInstallationIdentity(safeEnvelope, { safeStorage: fakeSafeStorage({ available: false }) }));
+rejects('safeStorage decryption refuses the Linux basic_text backend',
+  () => installation.unprotectInstallationIdentity(safeEnvelope, {
+    safeStorage: fakeSafeStorage({ backend: 'basic_text' }),
+  }));
 rejects('a safeStorage envelope with passphrase fields is rejected',
   () => installation.unprotectInstallationIdentity({ ...safeEnvelope, iv: 'AAAA' }, { safeStorage: safe }));
 rejects('a tampered safeStorage payload is rejected', () => {

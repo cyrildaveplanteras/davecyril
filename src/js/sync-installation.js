@@ -19,6 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const { generateInstallationKeys, importKeyBundle } = require('./sync-envelope');
 const { normalizeRegistryEntry } = require('./sync-key-registry');
+const { stableStringify } = require('./sync-package');
 
 const IDENTITY_VERSION = 1;
 const FILE_FORMAT = 'goldenhope-installation';
@@ -369,16 +370,67 @@ function importPublicIdentity(input) {
   };
 }
 
+// Human-checkable fingerprint of a public identity bundle. The digest covers
+// the canonical public identity fields and both public keys only; it never
+// includes private material. Running it on the exported bundle of either
+// installation produces the same value as running it on the received file.
+function fingerprintPublicIdentity(input) {
+  const imported = importPublicIdentity(input);
+  const keys = imported.entries
+    .map((entry) => ({
+      keyId: entry.keyId,
+      purpose: entry.purpose,
+      algorithm: entry.algorithm,
+      publicKey: entry.publicKey,
+    }))
+    .sort((left, right) => (
+      left.keyId < right.keyId ? -1 : left.keyId > right.keyId ? 1 : 0
+    ));
+  const canonical = {
+    format: imported.format,
+    version: imported.version,
+    installationId: imported.installation.installationId,
+    role: imported.installation.role,
+    branchId: imported.installation.branchId,
+    branchCode: imported.installation.branchCode,
+    deviceId: imported.installation.deviceId,
+    createdAtUtc: imported.installation.createdAtUtc,
+    keys,
+  };
+  const digest = crypto
+    .createHash('sha256')
+    .update(stableStringify(canonical), 'utf8')
+    .digest('hex');
+  const display = digest.slice(0, 32).toUpperCase().match(/.{4}/g).join('-');
+  return {
+    algorithm: 'SHA-256',
+    scope: 'goldenhope-public-identity-v1',
+    digest,
+    display,
+    installation: imported.installation,
+    keys,
+  };
+}
+
+// Single backend policy used for both create and load paths, including the
+// bootstrap and CLI. On Linux, Electron can fall back to a plaintext-like
+// `basic_text` backend; treat it as unavailable so the passphrase path is used.
 function safeStorageAvailable(safeStorage) {
   if (!safeStorage || typeof safeStorage !== 'object') return false;
   if (typeof safeStorage.isEncryptionAvailable !== 'function') return false;
   if (typeof safeStorage.encryptString !== 'function') return false;
   if (typeof safeStorage.decryptString !== 'function') return false;
   try {
-    return safeStorage.isEncryptionAvailable() === true;
+    if (safeStorage.isEncryptionAvailable() !== true) return false;
   } catch (_) {
     return false;
   }
+  if (typeof safeStorage.getSelectedStorageBackend === 'function') {
+    try {
+      if (safeStorage.getSelectedStorageBackend() === 'basic_text') return false;
+    } catch (_) { /* backend not queryable on this platform */ }
+  }
+  return true;
 }
 
 function assertPassphrase(passphrase) {
@@ -697,6 +749,8 @@ module.exports = {
   describeInstallation,
   exportPublicIdentity,
   importPublicIdentity,
+  fingerprintPublicIdentity,
+  safeStorageAvailable,
   protectInstallationIdentity,
   unprotectInstallationIdentity,
   identityPath,

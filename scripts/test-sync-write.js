@@ -122,6 +122,7 @@ const DELETE_ORDER = [
   'sync_acknowledgments',
   'sync_id_crosswalk',
   'sync_counters',
+  'sync_key_events',
   'sync_key_registry',
   'commission_transactions',
   'member_renewals',

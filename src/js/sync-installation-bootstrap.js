@@ -115,23 +115,6 @@ function profileMismatches(identity, profile) {
   return mismatches;
 }
 
-function safeStorageUsable(safeStorage) {
-  if (!safeStorage || typeof safeStorage.isEncryptionAvailable !== 'function') return false;
-  try {
-    if (!safeStorage.isEncryptionAvailable()) return false;
-  } catch (_) {
-    return false;
-  }
-  // On Linux, Electron can fall back to a plaintext-ish backend. Treat it as
-  // unavailable so the caller uses the passphrase encryption path instead.
-  if (typeof safeStorage.getSelectedStorageBackend === 'function') {
-    try {
-      if (safeStorage.getSelectedStorageBackend() === 'basic_text') return false;
-    } catch (_) { /* not Linux or backend not queryable */ }
-  }
-  return true;
-}
-
 function publicResult(fields) {
   return { businessSyncEnabled: false, ...fields };
 }
@@ -199,7 +182,7 @@ async function bootstrapSyncInstallation(options = {}) {
         reason: 'The identity file is passphrase-protected.',
       });
     }
-    if (envelope.protection === 'safeStorage' && !safeStorageUsable(safeStorage)) {
+    if (envelope.protection === 'safeStorage' && !installation.safeStorageAvailable(safeStorage)) {
       return publicResult({
         ok: false,
         status: 'safe-storage-unavailable',
@@ -350,7 +333,7 @@ async function bootstrapSyncInstallation(options = {}) {
   let saved;
   try {
     saved = installation.saveInstallationIdentity(identityFile, identity, {
-      safeStorage: safeStorageUsable(safeStorage) ? safeStorage : undefined,
+      safeStorage: installation.safeStorageAvailable(safeStorage) ? safeStorage : undefined,
       passphrase,
     });
   } catch (error) {

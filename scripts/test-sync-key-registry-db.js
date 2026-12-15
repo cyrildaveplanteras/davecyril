@@ -79,8 +79,14 @@ check('an invalid timestamp is rejected', badTimestamp);
     });
     const ownerEntries = installation.publicRegistryEntries(owner);
     const branchEntries = installation.publicRegistryEntries(branch);
+    const testKeyIds = [...ownerEntries, ...branchEntries].map((entry) => entry.keyId);
+    const testKeyPlaceholders = testKeyIds.map(() => '?').join(',');
 
     // Keep repeated local runs clean without touching any other installation.
+    await pool.execute(
+      `DELETE FROM sync_key_events WHERE key_id IN (${testKeyPlaceholders})`,
+      testKeyIds
+    );
     await pool.execute(
       'DELETE FROM sync_key_registry WHERE installation_id = ? OR installation_id = ?',
       [owner.installationId, branch.installationId]
@@ -90,8 +96,30 @@ check('an invalid timestamp is rejected', badTimestamp);
     const first = await dbRegistry.registerPublicKeys(pool, { entries: ownerEntries, registeredBy: 1 });
     check('the owner keys are inserted', first.inserted.length === 2 && first.existing.length === 0, first);
     check('registration returns public entries only', !JSON.stringify(first).includes('"d"'));
+    const registeredEvents = await dbRegistry.loadKeyEvents(pool, {
+      keyId: owner.keys.signing.keyId,
+    });
+    check('registration appends one REGISTERED audit event',
+      registeredEvents.length === 1 &&
+      registeredEvents[0].eventType === 'REGISTERED' &&
+      registeredEvents[0].actorUserId === 1 &&
+      registeredEvents[0].reason === null &&
+      registeredEvents[0].oldValues === null &&
+      registeredEvents[0].newValues.status === 'ACTIVE' &&
+      registeredEvents[0].newValues.keyId === owner.keys.signing.keyId &&
+      registeredEvents[0].newValues.installationId === owner.installationId &&
+      !Number.isNaN(Date.parse(registeredEvents[0].occurredAt)), registeredEvents);
+    const encryptionEvents = await dbRegistry.loadKeyEvents(pool, {
+      keyId: owner.keys.encryption.keyId,
+    });
+    check('both registered keys receive audit events',
+      encryptionEvents.length === 1 && encryptionEvents[0].eventType === 'REGISTERED');
     const second = await dbRegistry.registerPublicKeys(pool, { entries: ownerEntries, registeredBy: 1 });
     check('re-registration is idempotent', second.inserted.length === 0 && second.existing.length === 2, second);
+    check('idempotent re-registration appends no duplicate audit event',
+      (await dbRegistry.loadKeyEvents(pool, {
+        keyId: owner.keys.signing.keyId,
+      })).length === 1);
 
     const loadedOwner = await dbRegistry.loadRegistry(pool, { installationId: owner.installationId });
     check('the owner registry has two entries', loadedOwner.length === 2);
@@ -135,6 +163,8 @@ check('an invalid timestamp is rejected', badTimestamp);
     const unchanged = await dbRegistry.getRegistryKey(pool, ownerEntries[0].keyId);
     check('a rejected re-registration does not change the stored device',
       unchanged.deviceId === 'TEST-OWNER-MO-01');
+    check('a rejected conflicting registration appends no audit event',
+      (await dbRegistry.loadKeyEvents(pool, { keyId: ownerEntries[0].keyId })).length === 1);
     await rejects('an empty registration is rejected',
       () => dbRegistry.registerPublicKeys(pool, { entries: [] }));
     await rejects('an invalid registeredBy is rejected',
@@ -147,6 +177,7 @@ check('an invalid timestamp is rejected', badTimestamp);
       keyId: owner.keys.signing.keyId,
       reason: 'Scheduled rotation test',
       now: NOW,
+      revokedBy: 7,
     });
     check('revocation reports the change', revoked.revoked === true && revoked.alreadyRevoked === false, revoked);
     check('revocation stores the reason and timestamp',
@@ -154,6 +185,19 @@ check('an invalid timestamp is rejected', badTimestamp);
       revoked.entry.revokedAt instanceof Date &&
       revoked.entry.revokedAt.toISOString() === NOW &&
       revoked.entry.revokedReason === 'Scheduled rotation test', revoked.entry);
+    const afterRevokeEvents = await dbRegistry.loadKeyEvents(pool, {
+      keyId: owner.keys.signing.keyId,
+    });
+    check('revocation appends one REVOKED audit event',
+      afterRevokeEvents.length === 2 &&
+      afterRevokeEvents[1].eventType === 'REVOKED' &&
+      afterRevokeEvents[1].actorUserId === 7 &&
+      afterRevokeEvents[1].reason === 'Scheduled rotation test' &&
+      afterRevokeEvents[1].occurredAt === NOW &&
+      afterRevokeEvents[1].oldValues.status === 'ACTIVE' &&
+      afterRevokeEvents[1].newValues.status === 'REVOKED' &&
+      afterRevokeEvents[1].newValues.revokedReason === 'Scheduled rotation test' &&
+      afterRevokeEvents[1].newValues.revokedAt === NOW, afterRevokeEvents);
     check('a revoked key is no longer trusted',
       registry.evaluateSenderTrust(ownerHeader, await dbRegistry.loadRegistry(pool, {
         installationId: owner.installationId,
@@ -170,10 +214,37 @@ check('an invalid timestamp is rejected', badTimestamp);
     check('revocation is idempotent', again.revoked === false && again.alreadyRevoked === true);
     check('revoking again preserves the first reason',
       again.entry.revokedReason === 'Scheduled rotation test');
+    check('repeated revocation appends no duplicate audit event',
+      (await dbRegistry.loadKeyEvents(pool, {
+        keyId: owner.keys.signing.keyId,
+      })).length === 2);
+    const afterReactivate = await dbRegistry.registerPublicKeys(pool, {
+      entries: ownerEntries,
+      registeredBy: 1,
+    });
+    const stillRevoked = await dbRegistry.getRegistryKey(pool, owner.keys.signing.keyId);
+    check('re-registering a revoked key never reactivates it',
+      afterReactivate.inserted.length === 0 &&
+      afterReactivate.existing.includes(owner.keys.signing.keyId) &&
+      stillRevoked.status === 'REVOKED');
+    check('a reactivation attempt appends no audit event',
+      (await dbRegistry.loadKeyEvents(pool, {
+        keyId: owner.keys.signing.keyId,
+      })).length === 2);
     await rejects('revoking an unknown key is rejected',
       () => dbRegistry.revokeKey(pool, { keyId: 'ed25519-00000000000000000000000000000000', reason: 'missing' }));
     await rejects('a short revocation reason is rejected',
       () => dbRegistry.revokeKey(pool, { keyId: owner.keys.signing.keyId, reason: '' }));
+    await rejects('an invalid revoker id is rejected', () => dbRegistry.revokeKey(pool, {
+      keyId: owner.keys.signing.keyId,
+      reason: 'Invalid actor',
+      revokedBy: 0,
+    }));
+    await rejects('an unknown revocation option is rejected', () => dbRegistry.revokeKey(pool, {
+      keyId: owner.keys.signing.keyId,
+      reason: 'Invalid option',
+      extra: true,
+    }));
 
     console.log('\n[branch registration]');
     const branchRegistration = await dbRegistry.registerPublicKeys(pool, {
@@ -212,7 +283,29 @@ check('an invalid timestamp is rejected', badTimestamp);
       storage.length === 4 && storage.every((row) => Buffer.from(row.public_key, 'base64').length === 32));
     check('the registry table has no private-key column',
       !Object.keys(storage[0] || {}).some((key) => /private/i.test(key)));
+    const [eventStorage] = await pool.execute(
+      `SELECT COUNT(*) AS cnt FROM sync_key_events WHERE key_id IN (${testKeyPlaceholders})`,
+      testKeyIds
+    );
+    check('key audit events accumulate append-only',
+      Number(eventStorage[0].cnt) === 5, eventStorage[0].cnt);
+    const [eventColumns] = await pool.execute(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'sync_key_events'
+        ORDER BY ordinal_position`
+    );
+    check('the key event table is append-only bookkeeping',
+      eventColumns.map((row) => row.column_name).join(',')
+        === 'id,key_id,event_type,actor_user_id,occurred_at,reason,old_values,new_values,created_at');
+    check('an unknown key has no audit events',
+      (await dbRegistry.loadKeyEvents(pool, {
+        keyId: 'ed25519-00000000000000000000000000000000',
+      })).length === 0);
 
+    await pool.execute(
+      `DELETE FROM sync_key_events WHERE key_id IN (${testKeyPlaceholders})`,
+      testKeyIds
+    );
     await pool.execute(
       'DELETE FROM sync_key_registry WHERE installation_id = ? OR installation_id = ?',
       [owner.installationId, branch.installationId]

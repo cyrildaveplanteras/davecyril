@@ -4,6 +4,7 @@
 //   npm run sync:exchange -- export --recipient <public-identity.json> --out <dir>
 //   npm run sync:exchange -- ack --package-id <uuid> --recipient <public-identity.json> --out <dir>
 //   npm run sync:exchange -- import <file.ghsync> [--apply]
+//   npm run sync:exchange -- fingerprint [--identity <public-identity.json>]
 //
 // This is the operator tool for the manual file-exchange rehearsal. It runs
 // under Electron so the installation identity can be read from safeStorage (or
@@ -55,6 +56,14 @@ function usage() {
   identity [--out <dir>]
       Write this installation's public identity bundle (public keys only).
       Share it out of band so the other installation can trust this one.
+
+  fingerprint [--identity <file>]
+      Print a short human-checkable fingerprint plus the installation,
+      branch, device, both key ids, and both public keys. Without --identity
+      it fingerprints this installation's local identity; with --identity it
+      fingerprints the supplied public identity bundle. Compare the
+      fingerprint and key ids over a second channel and record them in the
+      pilot log before running "register".
 
   register --identity <file>
       Trust the public keys in another installation's public identity
@@ -310,6 +319,44 @@ async function commandIdentity(pool, options) {
   }, null, 2));
 }
 
+async function commandFingerprint(options) {
+  let bundle;
+  let source;
+  if (options.identity != null) {
+    const resolved = path.resolve(requireOption(options, 'identity'));
+    const raw = fs.readFileSync(resolved, 'utf8');
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      throw new Error(`Public identity file is not valid JSON: ${error.message}`);
+    }
+    bundle = parsed;
+    source = resolved;
+  } else {
+    const identity = loadIdentity();
+    bundle = installation.exportPublicIdentity(identity);
+    source = installation.identityPath(app.getPath('userData'));
+  }
+  const fingerprint = installation.fingerprintPublicIdentity(bundle);
+  console.log(JSON.stringify({
+    source,
+    installationId: fingerprint.installation.installationId,
+    role: fingerprint.installation.role,
+    branchId: fingerprint.installation.branchId,
+    branchCode: fingerprint.installation.branchCode,
+    deviceId: fingerprint.installation.deviceId,
+    createdAtUtc: fingerprint.installation.createdAtUtc,
+    keys: fingerprint.keys,
+    fingerprint: {
+      algorithm: fingerprint.algorithm,
+      scope: fingerprint.scope,
+      display: fingerprint.display,
+      digest: fingerprint.digest,
+    },
+  }, null, 2));
+}
+
 async function commandRegister(pool, options) {
   const identityPath = path.resolve(requireOption(options, 'identity'));
   const input = JSON.parse(fs.readFileSync(identityPath, 'utf8'));
@@ -435,10 +482,11 @@ async function main() {
     usage();
     return;
   }
-  if (!['status', 'export', 'ack', 'identity', 'register', 'import'].includes(command)) {
+  if (!['status', 'export', 'ack', 'identity', 'fingerprint', 'register', 'import'].includes(command)) {
     usage();
     throw new Error(`Unknown command: ${command}`);
   }
+  if (command === 'fingerprint') return await commandFingerprint(options);
   const pool = getPool();
   try {
     if (command === 'status') return await commandStatus(pool);

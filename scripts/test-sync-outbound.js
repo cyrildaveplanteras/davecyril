@@ -49,6 +49,10 @@ check('the acknowledgment importer is not wired into main.js',
   !read('main.js').includes('sync-ack-import'));
 check('the exchange CLI is not wired into main.js',
   !read('main.js').includes('sync-exchange'));
+check('the exchange CLI offers the public-identity fingerprint command',
+  read('scripts/sync-exchange.js').includes("'fingerprint'")
+  && read('scripts/sync-exchange.js').includes('commandFingerprint')
+  && read('scripts/sync-exchange.js').includes('fingerprintPublicIdentity'));
 check('Philippine wall time converts to UTC',
   outbound.philippineWallTimeToIsoUtc('2026-12-11 21:00:00') === '2026-12-11T13:00:00.000Z');
 check('an ISO timestamp is preserved', (() => {
@@ -135,6 +139,7 @@ const DELETE_ORDER = [
   'sync_acknowledgments',
   'sync_id_crosswalk',
   'sync_counters',
+  'sync_key_events',
   'sync_key_registry',
   'commission_transactions',
   'member_renewals',
@@ -790,6 +795,54 @@ async function prepareDatabase(name, installationId, branchId) {
     check('the acknowledgment package is staged',
       ackStaged.ok === true && ackStaged.received === 0);
 
+    const unknownAckEventId = crypto.randomUUID();
+    await rejects('an acknowledgment with an unknown event id is rejected',
+      () => ackImport.importAcknowledgment(poolA, {
+        manifest: ackUnwrapped.manifest,
+        acknowledgment: {
+          ...ackUnwrapped.acknowledgment,
+          results: [
+            { ...ackUnwrapped.acknowledgment.results[0], eventId: unknownAckEventId },
+            ...ackUnwrapped.acknowledgment.results.slice(1),
+          ],
+        },
+        receiver: { installationId: identityA.installationId, branchId: 2 },
+      }));
+    const [stillSentRow] = await poolA.execute(
+      'SELECT status, ack_event_id FROM sync_packages WHERE package_id = ?',
+      [packageId]
+    );
+    check('a rejected acknowledgment leaves the original package unacknowledged',
+      stillSentRow[0].status === 'SENT' && stillSentRow[0].ack_event_id == null);
+    const [noAckSummary] = await poolA.execute(
+      'SELECT COUNT(*) AS cnt FROM sync_acknowledgments WHERE ack_id = ?',
+      [acknowledgmentId]
+    );
+    check('a rejected acknowledgment stores no summary row',
+      Number(noAckSummary[0].cnt) === 0);
+    const [ackStillReceived] = await poolA.execute(
+      'SELECT status FROM sync_packages WHERE package_id = ?',
+      [ackPackageId]
+    );
+    check('a rejected acknowledgment leaves the inbound acknowledgment package staged',
+      ackStillReceived[0].status === 'RECEIVED');
+    await rejects('an acknowledgment that omits a packaged event id is rejected',
+      () => ackImport.importAcknowledgment(poolA, {
+        manifest: ackUnwrapped.manifest,
+        acknowledgment: {
+          ...ackUnwrapped.acknowledgment,
+          results: ackUnwrapped.acknowledgment.results.slice(0, -1),
+        },
+        receiver: { installationId: identityA.installationId, branchId: 2 },
+      }));
+    const [stillSentAfterOmission] = await poolA.execute(
+      'SELECT status, ack_event_id FROM sync_packages WHERE package_id = ?',
+      [packageId]
+    );
+    check('a rejected incomplete acknowledgment leaves the package unacknowledged',
+      stillSentAfterOmission[0].status === 'SENT'
+      && stillSentAfterOmission[0].ack_event_id == null);
+
     const importedAck = await ackImport.importAcknowledgment(poolA, {
       manifest: ackUnwrapped.manifest,
       acknowledgment: ackUnwrapped.acknowledgment,
@@ -837,6 +890,18 @@ async function prepareDatabase(name, installationId, branchId) {
     });
     check('re-importing the same acknowledgment is idempotent',
       repeatedAck.alreadyImported === true && repeatedAck.acknowledgmentId === acknowledgmentId);
+    await rejects('re-importing an acknowledgment with an unknown event id is rejected',
+      () => ackImport.importAcknowledgment(poolA, {
+        manifest: ackUnwrapped.manifest,
+        acknowledgment: {
+          ...ackUnwrapped.acknowledgment,
+          results: [
+            { ...ackUnwrapped.acknowledgment.results[0], eventId: crypto.randomUUID() },
+            ...ackUnwrapped.acknowledgment.results.slice(1),
+          ],
+        },
+        receiver: { installationId: identityA.installationId, branchId: 2 },
+      }));
     await rejects('a swapped acknowledgment document is rejected',
       () => ackImport.importAcknowledgment(poolA, {
         manifest: ackUnwrapped.manifest,

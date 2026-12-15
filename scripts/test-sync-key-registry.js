@@ -91,6 +91,22 @@ check('a JWK public key is accepted', reg.normalizeRegistryEntry({
   publicKey: sender.signing.publicKey,
 }).publicKey === senderEntry.publicKey);
 
+const lowOrderKeyBase64 = Buffer.alloc(32, 0).toString('base64');
+const lowOrderKeyBase64Url = Buffer.alloc(32, 0).toString('base64url');
+check('low-order X25519 points are detected',
+  env.isLowOrderX25519PublicKey(Buffer.alloc(32, 0))
+  && env.isLowOrderX25519PublicKey(Buffer.from('e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800', 'hex'))
+  && !env.isLowOrderX25519PublicKey(Buffer.from(recipientEntry.publicKey, 'base64')));
+rejects('a low-order X25519 public key is rejected in base64 form', () => reg.normalizeRegistryEntry({
+  ...recipientEntry,
+  keyId: recipient.encryption.keyId,
+  publicKey: lowOrderKeyBase64,
+}));
+rejects('a low-order X25519 public key is rejected in JWK form', () => reg.normalizeRegistryEntry({
+  ...recipientEntry,
+  keyId: recipient.encryption.keyId,
+  publicKey: { kty: 'OKP', crv: 'X25519', x: lowOrderKeyBase64Url },
+}));
 rejects('a key id that does not match the public key is rejected', () => reg.normalizeRegistryEntry({
   ...senderEntry,
   keyId: other.signing.keyId,
@@ -305,6 +321,11 @@ check('a recipient device mismatch is refused',
     ...recipientFor(recipientEntry),
     deviceId: 'OTHER-DEVICE',
   }, { now: NOW }).reason === 'RECIPIENT_DEVICE_MISMATCH');
+rejects('a low-order recipient X25519 public key is rejected',
+  () => reg.evaluateRecipientRegistration([recipientEntry], {
+    ...recipientFor(recipientEntry),
+    publicKey: { kty: 'OKP', crv: 'X25519', x: lowOrderKeyBase64Url },
+  }, { now: NOW }));
 
 console.log('\n[envelope integration]');
 const selected = reg.selectRecipientKey([recipientEntry], {

@@ -81,6 +81,7 @@ const { applySchema } = require('../src/js/pg-schema');
 const { applySyncSchema } = require('../src/js/pg-sync-schema');
 const staging = require('../src/js/sync-staging');
 const applier = require('../src/js/sync-applier');
+const ackImport = require('../src/js/sync-ack-import');
 
 const NOW = '2026-12-11 21:00:00';
 const NOW_UTC = '2026-12-11T13:00:00.000Z';
@@ -151,6 +152,7 @@ const DELETE_ORDER = [
   'sync_acknowledgments',
   'sync_id_crosswalk',
   'sync_counters',
+  'sync_key_events',
   'sync_key_registry',
   'commission_transactions',
   'member_renewals',
@@ -357,6 +359,97 @@ async function stage(pool, events, actor) {
       receivingInstallationId: OWNER_INSTALLATION,
       receivingBranchId: OWNER.branchId,
     }));
+
+    console.log('\n[acknowledgment import event cross-check]');
+    const outboundPackageId = crypto.randomUUID();
+    const acknowledgmentPackageId = crypto.randomUUID();
+    const originalEventId = crypto.randomUUID();
+    const foreignEventId = crypto.randomUUID();
+    const outboundEntityUuid = crypto.randomUUID();
+    const foreignEntityUuid = crypto.randomUUID();
+    const ackId = crypto.randomUUID();
+    await pool.execute(
+      `INSERT INTO sync_packages
+         (package_id, direction, from_installation_id, from_branch_id,
+          to_installation_id, to_branch_id, record_count, status)
+       VALUES (?, 'OUTBOUND', ?, ?, ?, ?, 1, 'SENT')`,
+      [outboundPackageId, OWNER_INSTALLATION, OWNER.branchId, KAT_INSTALLATION, KAT.branchId]
+    );
+    await pool.execute(
+      `INSERT INTO sync_packages
+         (package_id, direction, from_installation_id, from_branch_id,
+          to_installation_id, to_branch_id, record_count, status)
+       VALUES (?, 'INBOUND', ?, ?, ?, ?, 0, 'RECEIVED')`,
+      [acknowledgmentPackageId, KAT_INSTALLATION, KAT.branchId, OWNER_INSTALLATION, OWNER.branchId]
+    );
+    await pool.execute(
+      `INSERT INTO sync_outbox
+         (event_id, entity_type, entity_sync_uuid, operation, payload, status, package_id)
+       VALUES (?, 'member', ?, 'INSERT', '{}'::jsonb, 'SENT', ?)`,
+      [originalEventId, outboundEntityUuid, outboundPackageId]
+    );
+    await pool.execute(
+      `INSERT INTO sync_outbox
+         (event_id, entity_type, entity_sync_uuid, operation, payload, status)
+       VALUES (?, 'member', ?, 'INSERT', '{}'::jsonb, 'PENDING')`,
+      [foreignEventId, foreignEntityUuid]
+    );
+    const ackManifest = {
+      packageId: acknowledgmentPackageId,
+      packageType: 'ACKNOWLEDGMENT',
+      sourceBranchId: KAT.branchId,
+      sourceInstallationId: KAT_INSTALLATION,
+      intendedRecipient: { installationId: OWNER_INSTALLATION, branchId: OWNER.branchId },
+      eventCount: 0,
+      originalPackageId: outboundPackageId,
+    };
+    const ackDocument = {
+      acknowledgmentId: ackId,
+      originalPackageId: outboundPackageId,
+      receivingBranchId: KAT.branchId,
+      receivingInstallationId: KAT_INSTALLATION,
+      receivedAtUtc: NOW_UTC,
+      schemaVersion: '1.0.0',
+      results: [{ eventId: originalEventId, status: 'IMPORTED', reasonCode: 'OK', message: null }],
+    };
+    const importOptions = (results) => ({
+      manifest: ackManifest,
+      acknowledgment: { ...ackDocument, results },
+      receiver: { installationId: OWNER_INSTALLATION, branchId: OWNER.branchId },
+    });
+    await rejects('an acknowledgment with an unknown event id is rejected', () => ackImport.importAcknowledgment(
+      pool,
+      importOptions([{ ...ackDocument.results[0], eventId: crypto.randomUUID() }])
+    ));
+    await rejects('an acknowledgment with an event id from another package is rejected',
+      () => ackImport.importAcknowledgment(
+        pool,
+        importOptions([{ ...ackDocument.results[0], eventId: foreignEventId }])
+      ));
+    await rejects('an acknowledgment omitting the packaged event id is rejected',
+      () => ackImport.importAcknowledgment(pool, importOptions([])));
+    const [stillSent] = await pool.execute(
+      'SELECT status, ack_event_id FROM sync_packages WHERE package_id = ?',
+      [outboundPackageId]
+    );
+    check('rejected acknowledgments leave the original package SENT and unacknowledged',
+      stillSent[0].status === 'SENT' && stillSent[0].ack_event_id == null);
+    const imported = await ackImport.importAcknowledgment(pool, importOptions(ackDocument.results));
+    check('a matching acknowledgment is imported and closes the package',
+      imported.ok === true && imported.status === 'APPLIED'
+      && imported.counts.applied === 1 && imported.alreadyImported === false);
+    const [closedPackage] = await pool.execute(
+      'SELECT status, ack_event_id FROM sync_packages WHERE package_id = ?',
+      [outboundPackageId]
+    );
+    check('the original outbound package becomes ACKED',
+      closedPackage[0].status === 'ACKED'
+      && String(closedPackage[0].ack_event_id).toLowerCase() === ackId);
+    const [ackedOutbox] = await pool.execute(
+      'SELECT status FROM sync_outbox WHERE package_id = ?',
+      [outboundPackageId]
+    );
+    check('the acknowledged outbound event becomes ACKED', ackedOutbox[0].status === 'ACKED');
   } finally {
     try { await resetDisposableData(pool); } catch (_) { /* best effort */ }
     await pool.end();
