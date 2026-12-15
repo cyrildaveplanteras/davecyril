@@ -192,6 +192,13 @@ Legacy-number integrity check before and after the migration:
 
 Backfill validation: every synchronized table reports 100% UUIDs, zero duplicates, zero missing crosswalk rows, and zero integrity anomalies. The first and last legacy AF values remain `0538` and `4217`; the first and last legacy remittance values remain `REM-202607-0001` and `REM-202612-0003`.
 
+### Hardening schema migration record (2026-12-15)
+
+- Backup: `C:\Users\Hp\Documents\GoldenHopeBackups\goldenhope_pre_sync_key_events_20261215_203628.dump`, PostgreSQL custom dump (`PGDMP`), 2,695,920 bytes, header and `pg_restore --list` (324 entries) verified.
+- Rehearsal database: `goldenhope_sync_key_events_rehearsal_20261215`, restored with matching row counts and settings, migrated successfully, verified `ok: true` with all nine bookkeeping tables and 26 indexes, and business counts unchanged.
+- Production apply: `node scripts/sync-migrate.js --apply` against `goldenhope_db`; applied/verified 72 column definitions, 9 tables, and 26 indexes.
+- Post-apply verification: `sync-migrate` status `ok: true`; `sync_key_events` columns, primary key, `ck_sync_key_event_type` check constraint, and both indexes present; business row counts unchanged (3,320 members, 164 remittances, 4,787 details, 4,311 commissions, 637 renewals, 7,618 damayan deductions, 55 death cases, 20,944 crosswalk rows); both owner keys still `ACTIVE`; `sync.enabled` remains `false`; `sync_key_events` contains 0 rows.
+
 ## 8. Open items before real data exchange
 
 1. Provision the Katipunan pilot installation and send its public identity bundle to the owner.
@@ -207,7 +214,7 @@ Backfill validation: every synchronized table reports 100% UUIDs, zero duplicate
 11. `notifications:checkRenewals` can heal `members.renewal_date` and change `member_status` directly without an outbox event. Wire it through the writer or stop using it once real exchange starts.
 12. Startup repair migrations can write synchronized rows outside the outbox: `cleanupDraftRemittances` hard-deletes placeholder remittances (bypassing the delete gate), `fixCommissionValues` and `fixOrphanCommissions` rewrite details and commissions, and `reconcileMemberAddresses` clears dangling member addresses. They are idempotent on a consistent database, but before real exchange decide whether to disable them when the sync schema is enabled or route their changes through the writer.
 13. **Resolved 2026-12-14 — branch renewal cutoff.** The `remittance.Id >= 11` exclusion now applies only when the installation is the Main Office (`MO`) or has no complete sync profile. Branch installations use cutoff 0, so their first genuine post-registration payment writes the ledger row that locks MF; the 90-day initial-fee guard still excludes the registration fee. Implemented through `BusinessRules.renewalCutoffId` in `getMemberPaidThroughDate`, `handleMemberRenewal` (including the honorary ledger gate), and `backfillMemberRenewals`. Main Office history is unchanged: the 637 existing renewals and their ids are untouched. Covered by `scripts/test-installation-mode.js --db`, `scripts/test-business-rules.js`, and `scripts/test-mf-lock.js`.
-14. Apply the additive `sync_key_events` table (the ninth sync bookkeeping table) to production through the verified backup/rehearsal migration workflow before the pilot. The hardening pass verified it on disposable databases only; production has not yet received this schema change.
+14. **Resolved 2026-12-15 — `sync_key_events` migration applied to production.** After a verified `pg_dump` backup and a restored-copy rehearsal, `npm run sync:migrate -- --apply` created the additive ninth bookkeeping table and its indexes on `goldenhope_db`. Business row counts and key registry rows are unchanged, `sync.enabled` remains `false`, and `sync_key_events` is empty until the first registration or revocation.
 
 Review packet prepared: `docs/sync/CRYPTO_KEY_MANAGEMENT_REVIEW.md` (2026-12-15,
 baseline `db603ed`). It records the design, key lifecycle, threat model,

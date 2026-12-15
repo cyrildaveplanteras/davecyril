@@ -403,8 +403,10 @@ reactivation append no event. Registration records the registering Admin id as
 `actor_user_id`; revocation accepts an optional integer `revokedBy` (>= 1) and
 records it as `actor_user_id`. Rows are never updated or deleted; there is no
 reactivation path. `loadKeyEvents` provides a read-only query for the log. The
-table is additive in the schema module and is verified on disposable databases;
-it has not yet been applied to the production database.
+table is additive in the schema module, was verified on disposable databases,
+and was applied to the production owner database on 2026-12-15 after a verified
+backup and restored-copy rehearsal; production remains `sync.enabled = false`
+with unchanged business row counts and an empty event table.
 
 Sender trust checks, in order:
 
@@ -1029,7 +1031,11 @@ Environment: Windows, Node v26.7.0, npm 12.0.2, Electron 43.7.7, PostgreSQL
 `060948acfc728939d4e8e380fd5e2107a9153ea1` (on baseline
 `db603ed89dad529b3a1190a05892bcc115903269`) with `sync.enabled = false`. The
 new `sync_key_events` table was created and exercised on the disposable test
-databases; production has not yet had this additive schema change applied.
+databases and applied to the production owner database on 2026-12-15 after a
+verified backup (`goldenhope_pre_sync_key_events_20261215_203628.dump`) and a
+restored-copy rehearsal (`goldenhope_sync_key_events_rehearsal_20261215`). The
+migration left business counts and key registry rows unchanged and
+`sync.enabled = false`.
 
 | Suite | Checks | Result | Notes |
 |---|---:|---|---|
@@ -1164,3 +1170,4 @@ Reviewer signature: ______________________________  Date: ______________
 | 1.0 | 2026-12-15 | OpenCode | Initial review packet prepared at baseline `2ddc760`; review pending. |
 | 1.1 | 2026-12-15 | OpenCode | KM-05 closed in `db603ed`: packaging now requires an `ACTIVE`, registry-bound recipient encryption key. Evidence refreshed to 574 checks. |
 | 1.2 | 2026-12-15 | OpenCode | Hardening pass `060948a`: KM-01 fingerprint command and runbook procedure; KM-07 append-only `sync_key_events` and revoker tracking; KM-09 centralized `safeStorage` policy; KM-12 low-order/all-zero X25519 checks; KM-18 acknowledgment event-id cross-check. Evidence refreshed to 1,196 checks. |
+| 1.3 | 2026-12-15 | OpenCode | Applied additive `sync_key_events` migration to production after verified backup and rehearsal; business counts unchanged, `sync.enabled = false`. |
