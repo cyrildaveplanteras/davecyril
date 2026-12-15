@@ -22,7 +22,8 @@
 const crypto = require('crypto');
 const { buildPackage, validateAcknowledgment } = require('./sync-package');
 const { wrapPackage } = require('./sync-envelope');
-const { jwkFromStoredKey } = require('./sync-key-registry');
+const { jwkFromStoredKey, evaluateRecipientRegistration } = require('./sync-key-registry');
+const dbRegistry = require('./sync-key-registry-db');
 const { PACKAGE_TYPES, BUSINESS_PACKAGE_TYPES } = require('./sync-import');
 const installation = require('./sync-installation');
 
@@ -233,6 +234,31 @@ function assertRouting(packageType, senderRole, recipientRole) {
   }
 }
 
+// A public identity bundle only proves that the file is well-formed. Before a
+// package is encrypted to it, the encryption key must be active in the local
+// registry, with the same installation, branch, device, and public key. This
+// closes the easy operator-error path where a swapped bundle is packaged before
+// anyone notices it was never registered.
+async function assertRegisteredRecipient(conn, recipient, now) {
+  const registry = await dbRegistry.loadRegistry(conn, {
+    installationId: recipient.installationId,
+  });
+  const result = evaluateRecipientRegistration(registry, {
+    installationId: recipient.installationId,
+    branchId: recipient.branchId,
+    deviceId: recipient.deviceId,
+    encryptionKeyId: recipient.encryptionKeyId,
+    publicKey: recipient.publicKey,
+  }, { now });
+  if (!result.trusted) {
+    throw new Error(
+      `Recipient ${recipient.installationId} (${recipient.deviceId}) is not an active `
+      + `registered encryption key: ${result.reason}. Register the verified public identity `
+      + 'bundle before packaging.'
+    );
+  }
+}
+
 async function loadPendingRows(conn, limit) {
   const [rows] = await conn.execute(
     `SELECT id, event_id, entity_type, entity_sync_uuid, entity_legacy_id, operation,
@@ -380,6 +406,7 @@ async function createOutboundPackage(pool, options = {}) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    await assertRegisteredRecipient(conn, recipient, createdAtUtc);
     // Scan the whole pending window: rows routed to another branch must stay
     // PENDING, not be packed into this recipient's package.
     const pending = await loadPendingRows(conn, MAX_EVENT_LIMIT);
@@ -594,6 +621,7 @@ async function createAcknowledgmentPackage(pool, options = {}) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    await assertRegisteredRecipient(conn, recipient, createdAtUtc);
     const [originalRows] = await conn.execute(
       `SELECT package_id, direction, from_installation_id, from_branch_id,
               to_installation_id, to_branch_id, status, ack_event_id

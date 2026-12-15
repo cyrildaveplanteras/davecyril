@@ -44,11 +44,13 @@ function usage() {
 
   export --recipient <file> [--out <dir>] [--limit <n>]
       Package PENDING outbox rows for the recipient public identity.
+      The recipient encryption key must already be registered locally.
       Writes one .ghsync file and marks the package SENT.
 
   ack --package-id <uuid> --recipient <file> [--out <dir>]
       Build and write the return acknowledgment package for an inbound
-      package that has already been applied and acknowledged.
+      package that has already been applied and acknowledged. The recipient
+      encryption key must already be registered locally.
 
   identity [--out <dir>]
       Write this installation's public identity bundle (public keys only).

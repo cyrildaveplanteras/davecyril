@@ -345,6 +345,82 @@ function selectRecipientKey(registry, options = {}) {
   return keys[0];
 }
 
+// Verify that a recipient descriptor points at an active encryption key that is
+// already trusted in the local registry. A syntactically valid public identity
+// bundle is not enough on its own: the operator must register the peer first.
+function evaluateRecipientRegistration(registry, recipient, options = {}) {
+  assertPlainObject(recipient, 'recipient');
+  assertAllowedKeys(recipient, [
+    'installationId',
+    'branchId',
+    'deviceId',
+    'encryptionKeyId',
+    'publicKey',
+    'role',
+  ], 'recipient');
+  const installationId = String(recipient.installationId == null ? '' : recipient.installationId)
+    .toLowerCase();
+  assertUuid(installationId, 'recipient.installationId');
+  const branchId = Number(recipient.branchId);
+  assertInteger(branchId, 'recipient.branchId', 1);
+  assertString(recipient.deviceId, 'recipient.deviceId', 1, 100);
+  if (typeof recipient.encryptionKeyId !== 'string'
+      || !KEY_ID_PATTERN.test(recipient.encryptionKeyId)) {
+    throw new Error('recipient.encryptionKeyId is invalid.');
+  }
+  assertPlainObject(recipient.publicKey, 'recipient.publicKey');
+  if (recipient.publicKey.kty !== 'OKP' || recipient.publicKey.crv !== 'X25519') {
+    throw new Error('recipient.publicKey must be an X25519 JWK.');
+  }
+  if (typeof recipient.publicKey.x !== 'string'
+      || !BASE64URL_PATTERN.test(recipient.publicKey.x)) {
+    throw new Error('recipient.publicKey.x must be base64url.');
+  }
+  const rawPublicKey = Buffer.from(recipient.publicKey.x, 'base64url');
+  if (rawPublicKey.length !== 32 || rawPublicKey.toString('base64url') !== recipient.publicKey.x) {
+    throw new Error('recipient.publicKey.x must decode to 32 bytes of canonical base64url.');
+  }
+  if (keyIdFromPublicKey(recipient.publicKey) !== recipient.encryptionKeyId) {
+    throw new Error('recipient.encryptionKeyId does not match its public key.');
+  }
+
+  assertPlainObject(options, 'options');
+  assertAllowedKeys(options, ['now'], 'options');
+  const now = parseNow(options.now);
+  const entries = normalizeRegistry(registry);
+  const entry = entries.find((item) => item.keyId === recipient.encryptionKeyId);
+
+  if (!entry) return { trusted: false, reason: 'UNKNOWN_RECIPIENT_KEY', entry: null };
+  if (entry.purpose !== 'ENCRYPTION' || entry.algorithm !== 'X25519') {
+    return { trusted: false, reason: 'WRONG_RECIPIENT_KEY_PURPOSE', entry };
+  }
+  if (entry.status === 'REVOKED') return { trusted: false, reason: 'RECIPIENT_KEY_REVOKED', entry };
+  if (entry.status === 'PENDING') return { trusted: false, reason: 'RECIPIENT_KEY_PENDING', entry };
+  if (entry.status === 'EXPIRED') return { trusted: false, reason: 'RECIPIENT_KEY_EXPIRED', entry };
+  if (entry.status !== 'ACTIVE') {
+    return { trusted: false, reason: 'RECIPIENT_KEY_NOT_ACTIVE', entry };
+  }
+  if (entry.validFrom && now < entry.validFrom) {
+    return { trusted: false, reason: 'RECIPIENT_KEY_NOT_YET_VALID', entry };
+  }
+  if (entry.validUntil && now > entry.validUntil) {
+    return { trusted: false, reason: 'RECIPIENT_KEY_EXPIRED', entry };
+  }
+  if (entry.installationId !== installationId) {
+    return { trusted: false, reason: 'RECIPIENT_INSTALLATION_MISMATCH', entry };
+  }
+  if (entry.branchId !== branchId) {
+    return { trusted: false, reason: 'RECIPIENT_BRANCH_MISMATCH', entry };
+  }
+  if (entry.deviceId !== recipient.deviceId) {
+    return { trusted: false, reason: 'RECIPIENT_DEVICE_MISMATCH', entry };
+  }
+  if (entry.publicKey !== rawPublicKey.toString('base64')) {
+    return { trusted: false, reason: 'RECIPIENT_KEY_MISMATCH', entry };
+  }
+  return { trusted: true, reason: 'OK', entry };
+}
+
 module.exports = {
   KEY_PURPOSES,
   KEY_STATUSES,
@@ -354,6 +430,7 @@ module.exports = {
   normalizeRegistry,
   jwkFromStoredKey,
   evaluateSenderTrust,
+  evaluateRecipientRegistration,
   findActiveKeys,
   selectRecipientKey,
 };

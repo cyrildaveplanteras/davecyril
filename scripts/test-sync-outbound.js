@@ -218,12 +218,14 @@ async function prepareDatabase(name, installationId, branchId) {
     branchId: 2,
     branchCode: 'KAT',
     deviceId: 'BRANCH-KAT-01',
+    createdAtUtc: '2026-01-01T00:00:00.000Z',
   });
   const identityB = installation.createInstallationIdentity({
     role: 'OWNER',
     branchId: 1,
     branchCode: 'MO',
     deviceId: 'OWNER-MO-01',
+    createdAtUtc: '2026-01-01T00:00:00.000Z',
   });
 
   let poolA = null;
@@ -386,6 +388,31 @@ async function prepareDatabase(name, installationId, branchId) {
     check('the renewal ledger has no unstamped aggregate-child reference',
       renewalRow[0].payload.remittance_detail_uuid == null &&
       renewalRow[0].payload.remittance_uuid === pilot.remittanceUuid);
+
+    console.log('\n[recipient registration]');
+    const ownerRegistration = await dbRegistry.registerPublicKeys(poolA, {
+      entries: installation.publicRegistryEntries(identityB),
+    });
+    check('the branch registers the owner public keys before export',
+      ownerRegistration.inserted.length === 2);
+    const unregisteredIdentity = installation.createInstallationIdentity({
+      role: 'OWNER',
+      branchId: 1,
+      branchCode: 'MO',
+      deviceId: 'UNREGISTERED-MO-01',
+    });
+    const unregisteredRecipient = outbound.recipientFromPublicIdentity(
+      installation.exportPublicIdentity(unregisteredIdentity)
+    );
+    await rejects('an unregistered recipient bundle is refused',
+      () => outbound.createOutboundPackage(poolA, {
+        identity: identityA,
+        recipient: unregisteredRecipient,
+      }));
+    const [afterRefusal] = await poolA.execute(
+      "SELECT status FROM sync_outbox WHERE status = 'PENDING'"
+    );
+    check('the refused package leaves every outbox row PENDING', afterRefusal.length === 6);
 
     console.log('\n[package creation]');
     await rejects('unknown outbound options are rejected', () => outbound.createOutboundPackage(poolA, {
@@ -718,12 +745,8 @@ async function prepareDatabase(name, installationId, branchId) {
     db.resetPool();
     poolB = null;
     poolA = await openDatabase(testA);
-    const ownerRegistration = await dbRegistry.registerPublicKeys(poolA, {
-      entries: installation.publicRegistryEntries(identityB),
-    });
-    check('the branch registers the owner public keys',
-      ownerRegistration.inserted.length === 2);
     const ownerRegistry = await dbRegistry.loadRegistry(poolA, { status: 'ACTIVE' });
+    check('the branch registry persists the owner public keys', ownerRegistry.length === 2);
 
     const ackUnwrapped = envelope.unwrapInnerPackage(ackEnvelope, {
       recipientPrivateKey: identityA.keys.encryption.privateKey,

@@ -252,6 +252,60 @@ check('algorithm filtering finds encryption keys', reg.findActiveKeys([senderEnt
   now: NOW,
 }).length === 1);
 
+console.log('\n[recipient registration]');
+function recipientFor(entry) {
+  return {
+    installationId: entry.installationId,
+    branchId: entry.branchId,
+    deviceId: entry.deviceId,
+    encryptionKeyId: entry.keyId,
+    publicKey: jwkFor(entry),
+  };
+}
+const registeredRecipient = reg.evaluateRecipientRegistration(
+  [recipientEntry],
+  recipientFor(recipientEntry),
+  { now: NOW }
+);
+check('an active registered encryption key is trusted',
+  registeredRecipient.trusted === true && registeredRecipient.reason === 'OK',
+  registeredRecipient);
+check('recipient trust returns the registry entry',
+  registeredRecipient.entry?.keyId === recipient.encryption.keyId);
+check('an unregistered recipient key is refused',
+  reg.evaluateRecipientRegistration(
+    [senderEntry],
+    recipientFor(recipientEntry),
+    { now: NOW }
+  ).reason === 'UNKNOWN_RECIPIENT_KEY');
+check('a revoked recipient key is refused',
+  reg.evaluateRecipientRegistration([{
+    ...recipientEntry,
+    status: 'REVOKED',
+    revokedAt: '2026-05-01T00:00:00.000Z',
+  }], recipientFor(recipientEntry), { now: NOW }).reason === 'RECIPIENT_KEY_REVOKED');
+check('an expired recipient key is refused',
+  reg.evaluateRecipientRegistration(
+    [{ ...recipientEntry, status: 'EXPIRED' }],
+    recipientFor(recipientEntry),
+    { now: NOW }
+  ).reason === 'RECIPIENT_KEY_EXPIRED');
+check('a recipient key past validUntil is refused',
+  reg.evaluateRecipientRegistration([{
+    ...recipientEntry,
+    validUntil: '2026-05-01T00:00:00.000Z',
+  }], recipientFor(recipientEntry), { now: NOW }).reason === 'RECIPIENT_KEY_EXPIRED');
+check('a recipient branch mismatch is refused',
+  reg.evaluateRecipientRegistration([recipientEntry], {
+    ...recipientFor(recipientEntry),
+    branchId: 1,
+  }, { now: NOW }).reason === 'RECIPIENT_BRANCH_MISMATCH');
+check('a recipient device mismatch is refused',
+  reg.evaluateRecipientRegistration([recipientEntry], {
+    ...recipientFor(recipientEntry),
+    deviceId: 'OTHER-DEVICE',
+  }, { now: NOW }).reason === 'RECIPIENT_DEVICE_MISMATCH');
+
 console.log('\n[envelope integration]');
 const selected = reg.selectRecipientKey([recipientEntry], {
   installationId: recipientInstallationId,
