@@ -7,6 +7,11 @@ Manual, file-based synchronization between the Main Office owner installation
 financial data until the cryptographic design and key-management procedures
 have been reviewed by a qualified reviewer.
 
+The review packet is `docs/sync/CRYPTO_KEY_MANAGEMENT_REVIEW.md`. It is
+prepared, not approved. Read it before provisioning: it lists the blocking
+findings that apply even to the pilot, including the public-identity fingerprint
+check and the recipient-registry gap.
+
 **Rules carried into the pilot:**
 
 - `sync.enabled` stays `false` on both installations. The exchange is manual.
