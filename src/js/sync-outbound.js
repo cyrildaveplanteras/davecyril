@@ -863,6 +863,7 @@ module.exports = {
   outboxRowToPackageEvent,
   recipientFromPublicIdentity,
   normalizeRecipient,
+  resolveEventRoute,
   createOutboundPackage,
   createAcknowledgmentPackage,
   markPackageSent,
