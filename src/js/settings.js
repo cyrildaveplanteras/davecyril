@@ -18,6 +18,7 @@ let logsTotal = 0;
 let restoreFilePath = null;
 
 async function renderSettings() {
+  if (typeof stopSyncSettingsRefresh === 'function') stopSyncSettingsRefresh();
   const area = document.getElementById('contentArea');
   const user = getCurrentUser();
   const isAdmin = ['Admin', 'Branch Manager'].includes(user?.role);
@@ -35,6 +36,7 @@ async function renderSettings() {
           ${isAdmin ? '<div class="tab" data-tab="users" onclick="switchSettingsTab(\'users\')">Users</div>' : ''}
           ${isSuperAdmin ? '<div class="tab" data-tab="logs" onclick="switchSettingsTab(\'logs\')">Activity Logs</div>' : ''}
           ${isSuperAdmin ? '<div class="tab" data-tab="backup" onclick="switchSettingsTab(\'backup\')">Backup &amp; Restore</div>' : ''}
+          ${isSuperAdmin ? '<div class="tab" data-tab="sync" onclick="switchSettingsTab(\'sync\')">Synchronization</div>' : ''}
         </div>
 
         <div class="tab-content active" id="tab-general">
@@ -188,6 +190,8 @@ async function renderSettings() {
             </div>
           </div>
         </div>` : ''}
+
+        ${isSuperAdmin ? '<div class="tab-content" id="tab-sync"><div id="syncTabContent"></div></div>' : ''}
       </div>
     </div>`;
 
@@ -195,11 +199,15 @@ async function renderSettings() {
   loadUpdateSection();
   if (isAdmin) loadUsers();
   if (isSuperAdmin) loadActivityLogs();
+  if (isSuperAdmin && typeof renderSyncSettingsTab === 'function') renderSyncSettingsTab();
 }
 
 function switchSettingsTab(tab) {
+  if (tab !== 'sync' && typeof stopSyncSettingsRefresh === 'function') stopSyncSettingsRefresh();
+  if (tab === 'sync' && typeof startSyncSettingsRefresh === 'function') startSyncSettingsRefresh();
   document.querySelectorAll('.tabs .tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
   document.querySelectorAll('.tab-content').forEach(t => t.classList.toggle('active', t.id === `tab-${tab}`));
+  if (tab === 'sync' && typeof refreshSyncTransportStatus === 'function') refreshSyncTransportStatus();
 }
 
 async function loadGeneralSettings() {

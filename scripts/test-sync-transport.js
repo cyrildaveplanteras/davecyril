@@ -143,6 +143,37 @@ async function main() {
   check('the service module never speaks IPC itself',
     !serviceSource.includes('ipcMain'));
 
+  const syncSettingsSource = read('src/js/sync-settings.js');
+  const settingsSource = read('src/js/settings.js');
+  const mainHtml = read('src/pages/main.html');
+  const rendererMethods = [
+    'status', 'getConfig', 'saveConfig', 'setEnabled', 'runExport', 'scanInbox',
+    'listPeers', 'listRecent', 'openFolder', 'pickFolder', 'onStatusChanged',
+  ];
+  check('the synchronization renderer calls every transport method',
+    rendererMethods.every((method) => syncSettingsSource.includes(`syncTransport.${method}(`)));
+  check('the synchronization tab is Admin-only',
+    settingsSource.includes("isSuperAdmin ? '<div class=\"tab\" data-tab=\"sync\""));
+  check('the synchronization tab content is Admin-only',
+    settingsSource.includes("isSuperAdmin ? '<div class=\"tab-content\" id=\"tab-sync\""));
+  check('the renderer renders the tab after settings load',
+    settingsSource.includes('renderSyncSettingsTab();'));
+  check('the enable flow requires the exact word ENABLE',
+    syncSettingsSource.includes("input.value !== 'ENABLE'")
+    && syncSettingsSource.includes("setEnabled(true, 'ENABLE')"));
+  check('the renderer never uses ipcRenderer directly',
+    !syncSettingsSource.includes('ipcRenderer.')
+    && !syncSettingsSource.includes("require('electron')"));
+  check('the renderer never writes sync.enabled',
+    !syncSettingsSource.includes('sync.enabled'));
+  check('the renderer escapes dynamic status text',
+    syncSettingsSource.includes('escapeHtml('));
+  check('the gated warning is present',
+    syncSettingsSource.includes('Real member and financial data remain gated'));
+  check('main.html loads the synchronization renderer before settings',
+    mainHtml.indexOf('../js/sync-settings.js') > 0
+    && mainHtml.indexOf('../js/sync-settings.js') < mainHtml.indexOf('../js/settings.js'));
+
   console.log('\n[owner peer plan]');
   const owner = makeIdentity('OWNER', 1, 'MO', 'OWNER-MO-01');
   const kat = makeIdentity('BRANCH', 2, 'KAT', 'BRANCH-KAT-01');
