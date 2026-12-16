@@ -1,8 +1,13 @@
 # Automatic Folder Transport for GoldenHope Sync
 
 Date: 2026-12-16
-Status: Approved design, implementation not started
+Status: Implemented; disabled in production pending rollout gates
 Scope: Phase 4 — automatic packaging, import, and acknowledgment through watched folders
+
+Implementation status (2026-12-16): Tasks 1–10 of
+`docs/superpowers/plans/2026-12-16-automatic-folder-transport.md` are complete and
+merged on `main`. Automatic transport is delivered disabled; real-data use remains
+blocked on the rollout gates in that plan.
 
 ## 1. Context
 

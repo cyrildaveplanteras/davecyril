@@ -4,6 +4,9 @@
 
 **Goal:** Add an in-app, watched-folder transport that automatically packages eligible outbox events, imports valid `.ghsync` packages, and returns acknowledgments for clean imports, while leaving `sync.enabled = false` in production until every rollout gate passes.
 
+**Status (2026-12-16):** Tasks 1–10 are complete and on `main`. Automatic transport
+is delivered disabled; the rollout gates below remain open.
+
 **Architecture:** A database-free pure orchestration layer (`sync-transport.js`, `sync-transport-files.js`, `sync-transport-config.js`) reuses the existing envelope, outbound, import, staging, applier, acknowledgment, key-registry, and installation modules. An Electron-facing service (`sync-service.js`) owns timers, single-flight locks, status, and log rotation. `main.js` exposes Admin-only IPC; a new renderer file adds the Settings > Synchronization tab. The manual CLI and the automatic service share package/import/ack code through `sync-exchange-service.js`.
 
 **Tech Stack:** Electron main process, CommonJS modules, PostgreSQL pool wrapper, existing `scripts/test-*.js` check harness, renderer JavaScript with existing Settings card/tab/button styles.
@@ -2252,8 +2255,8 @@ git commit -m "docs(sync): add automatic transport operator guide"
 
 ## Rollout Checklist (after implementation)
 
-- [ ] All new and existing tests pass.
-- [ ] Production `sync.enabled` is still `false`.
+- [x] All new and existing tests pass.
+- [x] Production `sync.enabled` is still `false`.
 - [ ] Installer rebuilt only after tests pass.
 - [ ] External cryptographic/key-management review closed with findings resolved
       or accepted.
