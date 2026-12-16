@@ -20,8 +20,10 @@ Before enabling automatic transport on any installation:
    `docs/sync/CRYPTO_KEY_MANAGEMENT_REVIEW.md` is closed. Findings KM-02,
    KM-03, KM-04, KM-06, KM-08, KM-10, KM-11, KM-13 through KM-17, KM-19, and
    KM-20 are resolved or formally accepted by the owner.
-2. The installer under `release/` has been rebuilt from the reviewed source. The
-   existing installer predates the hardening work and must not be deployed.
+2. The installer under `release/` has been rebuilt from the final reviewed
+   source. A post-hardening build exists (`GoldenHope-Setup-1.4.13.exe`,
+   unsigned); rebuild it if the review or pilot changes code, and do not deploy
+   it before the gates in this section close.
 3. The sync schema is installed (`sync.schema.enabled = true`) and the
    installation identity is present.
 4. Both installations have exchanged and fingerprinted public identity bundles
