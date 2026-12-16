@@ -82,6 +82,26 @@ contextBridge.exposeInMainWorld('api', {
   openRestoreDialog: () => ipcRenderer.invoke('dialog:openFile'),
   restoreDatabase: (filepath) => ipcRenderer.invoke('settings:restore', { filepath }),
 
+  // Automatic folder transport (Admin only; enforced in the main process)
+  syncTransport: {
+    status: () => ipcRenderer.invoke('sync:transport:status'),
+    getConfig: () => ipcRenderer.invoke('sync:transport:getConfig'),
+    saveConfig: (config) => ipcRenderer.invoke('sync:transport:saveConfig', { config }),
+    setEnabled: (enabled, confirmation) =>
+      ipcRenderer.invoke('sync:transport:setEnabled', { enabled, confirmation }),
+    runExport: () => ipcRenderer.invoke('sync:transport:runExport'),
+    scanInbox: () => ipcRenderer.invoke('sync:transport:scanInbox'),
+    listPeers: () => ipcRenderer.invoke('sync:transport:listPeers'),
+    listRecent: (limit) => ipcRenderer.invoke('sync:transport:listRecent', { limit }),
+    openFolder: (folder) => ipcRenderer.invoke('sync:transport:openFolder', { folder }),
+    pickFolder: () => ipcRenderer.invoke('sync:transport:pickFolder'),
+    onStatusChanged: (callback) => {
+      const handler = (_event, status) => callback(status);
+      ipcRenderer.on('sync:transport:status-changed', handler);
+      return () => ipcRenderer.removeListener('sync:transport:status-changed', handler);
+    },
+  },
+
   // System Lock (configurable system-wide month lock)
   checkSystemLock: () => ipcRenderer.invoke('lock:check'),
   setSystemLock: (startDate, startTime, endDate, endTime, reason, userId) => ipcRenderer.invoke('lock:set', { startDate, startTime, endDate, endTime, reason, userId }),

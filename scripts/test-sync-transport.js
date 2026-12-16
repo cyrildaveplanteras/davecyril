@@ -96,6 +96,53 @@ async function main() {
   check('sync-outbound exports resolveEventRoute',
     typeof outbound.resolveEventRoute === 'function');
 
+  const mainSource = read('main.js');
+  const preloadSource = read('preload.js');
+  const serviceSource = read('src/js/sync-service.js');
+  const channels = [
+    'sync:transport:status',
+    'sync:transport:getConfig',
+    'sync:transport:saveConfig',
+    'sync:transport:setEnabled',
+    'sync:transport:runExport',
+    'sync:transport:scanInbox',
+    'sync:transport:listPeers',
+    'sync:transport:listRecent',
+    'sync:transport:openFolder',
+    'sync:transport:pickFolder',
+  ];
+  check('every transport channel is registered in main.js',
+    channels.every((channel) => mainSource.includes(`'${channel}'`)));
+  check('main.js registers the status broadcast channel',
+    mainSource.includes("'sync:transport:status-changed'"));
+  check('main.js creates the transport service after the sync bootstrap',
+    mainSource.includes('createSyncTransportService')
+    && mainSource.indexOf('const transportService = createSyncTransport();')
+      > mainSource.indexOf('await bootstrapSyncInstallation({'));
+  check('main.js stops the service on quit',
+    /before-quit[\s\S]{0,400}syncTransportService\.stop\(\)/.test(mainSource));
+  check('the transport IPC is Admin-only',
+    /function syncTransportAccess\(event\)[\s\S]{0,200}authGuard\(event, \['Admin'\]\)/
+      .test(mainSource));
+  check('setEnabled requires typing ENABLE',
+    /confirmation !== 'ENABLE'/.test(mainSource));
+  check('transport changes are audited',
+    mainSource.includes("'Sync Transport Enabled'")
+    && mainSource.includes("'Sync Transport Disabled'"));
+  check('preload exposes the transport API', preloadSource.includes('syncTransport: {'));
+  check('preload forwards every transport channel',
+    channels.every((channel) => preloadSource.includes(`ipcRenderer.invoke('${channel}'`)));
+  check('preload exposes the status subscription',
+    preloadSource.includes("ipcRenderer.on('sync:transport:status-changed'"));
+  check('the settings allowlist is not widened',
+    mainSource.includes("const ALLOWED_SETTING_KEYS = ['org_name', 'org_address', 'org_contact', 'org_email', 'auto_download_updates'];"));
+  check('main.js wires only the transport service, not lower sync modules',
+    !/require\('\.\/src\/js\/sync-(?:outbound|import|applier|staging|acknowledgment|exchange)/.test(mainSource));
+  check('the service module does not require Electron',
+    !serviceSource.includes("require('electron')"));
+  check('the service module never speaks IPC itself',
+    !serviceSource.includes('ipcMain'));
+
   console.log('\n[owner peer plan]');
   const owner = makeIdentity('OWNER', 1, 'MO', 'OWNER-MO-01');
   const kat = makeIdentity('BRANCH', 2, 'KAT', 'BRANCH-KAT-01');

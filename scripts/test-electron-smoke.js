@@ -118,6 +118,11 @@ async function api(method, ...args) {
   return win.webContents.executeJavaScript(expression, true);
 }
 
+async function syncApi(method, ...args) {
+  const expression = `window.api.syncTransport[${JSON.stringify(method)}](${args.map((arg) => JSON.stringify(arg)).join(',')})`;
+  return win.webContents.executeJavaScript(expression, true);
+}
+
 (async () => {
   console.log(`\n[database: ${testName}]`);
   check('test database differs from the configured database', testName !== configuredName, { configuredName, testName });
@@ -223,6 +228,26 @@ async function api(method, ...args) {
   check('an Admin can log in', login && login.success === true, login);
   if (!login || login.success !== true) throw new Error('Login failed; later handler checks would only report auth errors.');
   const adminId = login.user.id;
+
+  console.log('\n[transport IPC]');
+  const transportStatus = await syncApi('status');
+  check('an Admin can read the transport status',
+    transportStatus && transportStatus.success === true
+    && transportStatus.data.state === 'DISABLED', transportStatus);
+  const transportConfig = await syncApi('getConfig');
+  check('an Admin can read the transport configuration',
+    transportConfig && transportConfig.success === true
+    && transportConfig.data.enabled === false, transportConfig);
+  const transportEnableDenied = await syncApi('setEnabled', true, '');
+  check('enabling requires the typed confirmation',
+    transportEnableDenied && transportEnableDenied.success === false
+    && /ENABLE/.test(transportEnableDenied.error), transportEnableDenied);
+  check('a refused enable leaves sync disabled',
+    (await scalar("SELECT \"SettingValue\" FROM app_settings WHERE \"SettingKey\" = 'sync.enabled'")) === 'false');
+  const transportRun = await syncApi('runExport');
+  check('a manual export is refused while the service is disabled',
+    transportRun && transportRun.success === true
+    && transportRun.data.ok === false && transportRun.data.reason === 'NOT_RUNNING', transportRun);
 
   const previewAll = await api('deductionPreview', null);
   check('the deduction preview counts only KAT active members',
@@ -434,6 +459,11 @@ async function api(method, ...args) {
 
   const encoderPreview = await api('deductionPreview', null);
   check('an Encoder can read the deduction preview', encoderPreview.success === true, encoderPreview);
+
+  const encoderTransport = await syncApi('status');
+  check('an Encoder cannot read the transport status',
+    encoderTransport && encoderTransport.success === false
+    && /permission/i.test(encoderTransport.error), encoderTransport);
 
   const encoderSave = await api('saveRemittance', {
     DateDeposit: depositDate,

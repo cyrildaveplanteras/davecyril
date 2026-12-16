@@ -6,7 +6,7 @@ require('dotenv').config();
 const { loadDbConfig, hasUsableDbConfig, saveDbConfig, deleteUserConfig } = require('./src/js/db-config');
 loadDbConfig(__dirname);
 
-const { app, BrowserWindow, ipcMain, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, safeStorage, shell, dialog } = require('electron');
 const path = require('path');
 const db = require('./src/js/database');
 const bcrypt = require('bcryptjs');
@@ -15,10 +15,13 @@ const { ensurePostgresRunning, cleanupPostgres } = require('./src/js/auto-postgr
 const BusinessRules = require('./src/js/business-rules');
 const { runMigrations } = require('./src/js/pg-migrations');
 const { bootstrapSyncInstallation } = require('./src/js/sync-installation-bootstrap');
+const { createSyncTransportService } = require('./src/js/sync-service');
 const SyncWrite = require('./src/js/sync-write');
 const SyncDelete = require('./src/js/sync-delete');
 const syncNumbering = require('./src/js/sync-numbering');
 const InstallationMode = require('./src/js/installation-mode');
+
+let syncTransportService = null;
 
 // Earliest possible breadcrumb: proves which build actually started (and that
 // Electron reached our code at all). Written before app.whenReady(), so even a
@@ -614,6 +617,17 @@ async function continueStartup() {
       + (syncBootstrapErr && syncBootstrapErr.message ? syncBootstrapErr.message : String(syncBootstrapErr)));
   }
 
+  // Automatic folder transport. This only starts when sync.enabled is true; the
+  // service itself reads the stored flag and stays DISABLED otherwise. Creation
+  // is attempted again on demand from the Admin IPC handlers so a transient
+  // startup failure does not leave the settings tab permanently unavailable.
+  const transportService = createSyncTransport();
+  if (transportService) {
+    transportService.start().catch((error) => {
+      mainLog(`[SYNC-TRANSPORT] start failed: ${error.message}`);
+    });
+  }
+
   mainLog('[BOOT] creating window');
   createWindow();
 
@@ -685,6 +699,11 @@ app.on('activate', () => {
 
 app.on('before-quit', () => {
   console.error('[DIAG] before-quit fired');
+  try {
+    if (syncTransportService) {
+      syncTransportService.stop().catch(() => { /* shutdown is best effort */ });
+    }
+  } catch (_) { /* never block quit on transport */ }
   cleanupPostgres();
 });
 
@@ -4224,6 +4243,195 @@ ipcMain.handle('settings:set', async (event, { key, value } = {}) => {
       .slice(0, MAX_SETTING_VALUE_LENGTH);
     await pool.execute('INSERT INTO app_settings (SettingKey, SettingValue) VALUES (?,?) ON CONFLICT (SettingKey) DO UPDATE SET SettingValue = EXCLUDED.SettingValue', [key, clipped]);
     return { success: true };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+// ===== AUTOMATIC TRANSPORT IPC =====
+// Transport settings and the master flag are deliberately NOT part of the
+// settings:set allowlist above. Only an Admin can change them, and only through
+// these dedicated handlers, so a generic renderer call can never enable sync.
+
+function createSyncTransport() {
+  if (syncTransportService) return syncTransportService;
+  try {
+    syncTransportService = createSyncTransportService({
+      pool: db.getPool(),
+      userDataPath: app.getPath('userData'),
+      documentsPath: app.getPath('documents'),
+      safeStorage,
+      passphrase: process.env.GOLDENHOPE_SYNC_PASSPHRASE || undefined,
+      logger: (level, message) => mainLog(`[SYNC-TRANSPORT] ${level} ${message}`),
+      onStatus: broadcastSyncTransportStatus,
+    });
+  } catch (error) {
+    mainLog(`[SYNC-TRANSPORT] creation failed: ${error.message}`);
+  }
+  return syncTransportService;
+}
+
+function broadcastSyncTransportStatus(status) {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win.isDestroyed()) continue;
+    try { win.webContents.send('sync:transport:status-changed', status); } catch (_) { /* ignore */ }
+  }
+}
+
+function syncTransportUnavailable() {
+  return { success: false, error: 'The synchronization service is not ready.' };
+}
+
+// Every transport channel is Admin-only. The service is created lazily so a
+// startup failure (for example a migration problem) cannot crash the app, and
+// so the smoke harness can exercise the real handlers without booting a window.
+function syncTransportAccess(event) {
+  const g = authGuard(event, ['Admin']);
+  if (!g.ok) return { ok: false, response: { success: false, error: g.error } };
+  if (!syncTransportService) createSyncTransport();
+  if (!syncTransportService) return { ok: false, response: syncTransportUnavailable() };
+  return { ok: true, session: g.session };
+}
+
+ipcMain.handle('sync:transport:status', async (event) => {
+  const access = syncTransportAccess(event);
+  if (!access.ok) return access.response;
+  try {
+    return { success: true, data: await syncTransportService.getStatus() };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('sync:transport:getConfig', async (event) => {
+  const access = syncTransportAccess(event);
+  if (!access.ok) return access.response;
+  try {
+    return { success: true, data: await syncTransportService.getConfig() };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('sync:transport:saveConfig', async (event, { config } = {}) => {
+  const access = syncTransportAccess(event);
+  if (!access.ok) return access.response;
+  try {
+    if (config === null || typeof config !== 'object' || Array.isArray(config)) {
+      return { success: false, error: 'A configuration object is required.' };
+    }
+    const locked = await rejectIfLocked(db.getPool());
+    if (locked) return locked;
+    return { success: true, data: await syncTransportService.saveConfig(config) };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('sync:transport:setEnabled', async (event, { enabled, confirmation } = {}) => {
+  const access = syncTransportAccess(event);
+  if (!access.ok) return access.response;
+  try {
+    if (typeof enabled !== 'boolean') {
+      return { success: false, error: 'enabled must be true or false.' };
+    }
+    if (enabled && confirmation !== 'ENABLE') {
+      return { success: false, error: 'Type ENABLE to confirm automatic synchronization.' };
+    }
+    const pool = db.getPool();
+    const locked = await rejectIfLocked(pool);
+    if (locked) return locked;
+    const status = await syncTransportService.setEnabled(enabled);
+    await logAudit(
+      pool,
+      access.session.userId || null,
+      enabled ? 'Sync Transport Enabled' : 'Sync Transport Disabled',
+      enabled
+        ? 'Automatic folder transport enabled by Admin.'
+        : 'Automatic folder transport disabled by Admin.'
+    );
+    return { success: true, data: status };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('sync:transport:runExport', async (event) => {
+  const access = syncTransportAccess(event);
+  if (!access.ok) return access.response;
+  try {
+    return { success: true, data: await syncTransportService.runExportNow() };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('sync:transport:scanInbox', async (event) => {
+  const access = syncTransportAccess(event);
+  if (!access.ok) return access.response;
+  try {
+    return { success: true, data: await syncTransportService.scanInboxNow() };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('sync:transport:listPeers', async (event) => {
+  const access = syncTransportAccess(event);
+  if (!access.ok) return access.response;
+  try {
+    return { success: true, data: syncTransportService.listPeers() };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('sync:transport:listRecent', async (event, { limit } = {}) => {
+  const access = syncTransportAccess(event);
+  if (!access.ok) return access.response;
+  try {
+    const parsed = Number(limit);
+    const safeLimit = Number.isInteger(parsed) && parsed > 0 ? Math.min(parsed, 500) : 50;
+    return { success: true, data: await syncTransportService.listRecent(safeLimit) };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('sync:transport:openFolder', async (event, { folder } = {}) => {
+  const access = syncTransportAccess(event);
+  if (!access.ok) return access.response;
+  try {
+    const allowed = ['root', 'inbox', 'outbox', 'processed', 'error'];
+    if (!allowed.includes(folder)) {
+      return { success: false, error: 'Unknown synchronization folder.' };
+    }
+    const status = await syncTransportService.getStatus();
+    const folderPath = status && status.folders ? status.folders[folder] : null;
+    if (!folderPath) {
+      return { success: false, error: 'That synchronization folder is not available yet.' };
+    }
+    const openError = await shell.openPath(folderPath);
+    if (openError) return { success: false, error: openError };
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: maskSqlError(error) };
+  }
+});
+
+ipcMain.handle('sync:transport:pickFolder', async (event) => {
+  const access = syncTransportAccess(event);
+  if (!access.ok) return access.response;
+  try {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const result = await dialog.showOpenDialog(win, {
+      title: 'Choose the GoldenHope synchronization folder',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return { success: true, data: null };
+    }
+    return { success: true, data: path.resolve(result.filePaths[0]) };
   } catch (error) {
     return { success: false, error: maskSqlError(error) };
   }
