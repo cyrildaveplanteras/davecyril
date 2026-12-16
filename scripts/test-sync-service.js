@@ -345,10 +345,14 @@ async function main() {
     check('setEnabled(true) starts the service', enabled.state === 'RUNNING', enabled);
     check('setEnabled(true) writes the setting',
       h7.pool.settings['sync.enabled'] === 'true');
+    check('setEnabled(true) reports the config as enabled',
+      enabled.config != null && enabled.config.enabled === true, enabled.config);
     const disabled = await h7.service.setEnabled(false);
     check('setEnabled(false) stops the service', disabled.state === 'DISABLED');
     check('setEnabled(false) writes the setting',
       h7.pool.settings['sync.enabled'] === 'false');
+    check('setEnabled(false) reports the config as disabled',
+      disabled.config != null && disabled.config.enabled === false, disabled.config);
 
     console.log('\n[single-flight cycles]');
     const docs8 = path.join(base, 'docs8');

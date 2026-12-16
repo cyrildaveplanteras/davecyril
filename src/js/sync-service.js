@@ -314,6 +314,7 @@ function createSyncTransportService(deps = {}) {
     state.reason = null;
     state.startedAt = null;
     state.peerPlan = null;
+    if (state.config) state.config = { ...state.config, enabled: false };
     log('INFO', 'automatic transport stopped.');
     return refreshStatus();
   }
