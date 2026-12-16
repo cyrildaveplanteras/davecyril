@@ -18,7 +18,6 @@
 //   - returned envelope files are written with owner-only permissions.
 require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
 const { app, safeStorage } = require('electron');
-const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -29,13 +28,8 @@ const { getPool } = require('../src/js/database');
 const { getSyncSchemaStatus } = require('../src/js/pg-sync-schema');
 const installation = require('../src/js/sync-installation');
 const dbRegistry = require('../src/js/sync-key-registry-db');
-const envelope = require('../src/js/sync-envelope');
 const outbound = require('../src/js/sync-outbound');
-const { planImport } = require('../src/js/sync-import');
-const staging = require('../src/js/sync-staging');
-const { applyPackage } = require('../src/js/sync-applier');
-const acknowledgment = require('../src/js/sync-acknowledgment');
-const ackImport = require('../src/js/sync-ack-import');
+const exchange = require('../src/js/sync-exchange-service');
 
 function usage() {
   console.log(`GoldenHope manual sync exchange
@@ -167,9 +161,9 @@ function assertManualMode(settings) {
   }
 }
 
-async function loadInputs(pool) {
+async function loadInputs(pool, options = {}) {
   const settings = await readSettings(pool);
-  assertManualMode(settings);
+  if (options.requireManualMode !== false) assertManualMode(settings);
   const status = await getSyncSchemaStatus(pool);
   if (!status.ok) {
     throw new Error('The sync schema is incomplete. Run "npm run sync:migrate -- --apply" first.');
@@ -184,13 +178,8 @@ async function loadInputs(pool) {
 }
 
 async function commandStatus(pool) {
-  const { settings, identity, description } = await loadInputs(pool);
-  const [outbox] = await pool.execute(
-    'SELECT status, COUNT(*) AS cnt FROM sync_outbox GROUP BY status ORDER BY status'
-  );
-  const [packages] = await pool.execute(
-    'SELECT status, COUNT(*) AS cnt FROM sync_packages GROUP BY status ORDER BY status'
-  );
+  const { settings, description } = await loadInputs(pool, { requireManualMode: false });
+  const summary = await exchange.getStatusSummary(pool);
   const [recent] = await pool.execute(
     `SELECT package_id, direction, status, record_count, created_at
        FROM sync_packages ORDER BY created_at DESC, package_id LIMIT 10`
@@ -202,8 +191,9 @@ async function commandStatus(pool) {
     syncEnabled: settings['sync.enabled'] === 'true',
     schemaEnabled: settings['sync.schema.enabled'] === 'true',
     schemaVersion: settings['sync.schema_version'],
-    outbox: Object.fromEntries(outbox.map((row) => [row.status, Number(row.cnt)])),
-    packages: Object.fromEntries(packages.map((row) => [row.status, Number(row.cnt)])),
+    outbox: summary.outbox,
+    packages: summary.packages,
+    openConflicts: summary.openConflicts,
     recentPackages: recent,
   }, null, 2));
 }
@@ -211,7 +201,7 @@ async function commandStatus(pool) {
 async function commandExport(pool, options) {
   const recipientPath = path.resolve(requireOption(options, 'recipient'));
   const recipientInput = JSON.parse(fs.readFileSync(recipientPath, 'utf8'));
-  const { identity, description } = await loadInputs(pool);
+  const { identity } = await loadInputs(pool);
   const recipient = outbound.recipientFromPublicIdentity(recipientInput);
   const limit = options.limit == null ? undefined : Number(options.limit);
   if (limit != null && (!Number.isInteger(limit) || limit < 1)) {
@@ -219,15 +209,13 @@ async function commandExport(pool, options) {
   }
 
   const directory = resolveDirectory(options.out);
-  let fileName = null;
-  let filePath = null;
-  const built = await outbound.createOutboundPackage(pool, {
+  const built = await exchange.exportPackage(pool, {
     identity,
     recipient,
     limit,
-    writeEnvelope: async ({ packageId, envelope }) => {
-      fileName = `${description.branchCode}-${timestampSlug()}-${packageId.slice(0, 8)}.ghsync`;
-      filePath = writeEnvelope(directory, fileName, envelope);
+    writeEnvelope: async ({ fileName, envelope }) => {
+      const filePath = writeEnvelope(directory, fileName, envelope);
+      return { filePath };
     },
   });
   if (!built.ok) {
@@ -235,11 +223,6 @@ async function commandExport(pool, options) {
     return;
   }
 
-  const sent = await outbound.markPackageSent(pool, {
-    packageId: built.packageId,
-    fileName,
-    envelope: built.envelope,
-  });
   console.log(JSON.stringify({
     packageId: built.packageId,
     packageType: built.packageType,
@@ -249,9 +232,9 @@ async function commandExport(pool, options) {
       branchId: recipient.branchId,
       deviceId: recipient.deviceId,
     },
-    file: filePath,
-    fileSha256: sent.fileSha256,
-    status: sent.status,
+    file: built.filePath,
+    fileSha256: built.fileSha256,
+    status: built.status,
   }, null, 2));
 }
 
@@ -259,44 +242,31 @@ async function commandAck(pool, options) {
   const packageId = requireOption(options, 'package-id');
   const recipientPath = path.resolve(requireOption(options, 'recipient'));
   const recipientInput = JSON.parse(fs.readFileSync(recipientPath, 'utf8'));
-  const { identity, description } = await loadInputs(pool);
-
-  const ack = await acknowledgment.acknowledgePackage(pool, {
-    packageId,
-    receivingInstallationId: identity.installationId,
-    receivingBranchId: identity.branchId,
-  });
+  const { identity } = await loadInputs(pool);
   const directory = resolveDirectory(options.out);
-  let fileName = null;
-  let filePath = null;
-  const built = await outbound.createAcknowledgmentPackage(pool, {
+  const built = await exchange.sendAcknowledgment(pool, {
+    packageId,
     identity,
     recipient: outbound.recipientFromPublicIdentity(recipientInput),
-    acknowledgment: ack.acknowledgment,
-    writeEnvelope: async ({ packageId: acknowledgmentPackageId, envelope }) => {
-      fileName = `${description.branchCode}-ack-${timestampSlug()}-${acknowledgmentPackageId.slice(0, 8)}.ghsync`;
-      filePath = writeEnvelope(directory, fileName, envelope);
+    writeEnvelope: async ({ fileName, envelope }) => {
+      const filePath = writeEnvelope(directory, fileName, envelope);
+      return { filePath };
     },
-  });
-  const sent = await outbound.markPackageSent(pool, {
-    packageId: built.packageId,
-    fileName,
-    envelope: built.envelope,
   });
   console.log(JSON.stringify({
     acknowledgmentPackageId: built.packageId,
-    originalPackageId: ack.packageId,
-    acknowledgmentId: ack.acknowledgment.acknowledgmentId,
-    resultStatus: ack.status,
-    counts: ack.counts,
-    file: filePath,
-    fileSha256: sent.fileSha256,
-    status: sent.status,
+    originalPackageId: built.originalPackageId,
+    acknowledgmentId: built.acknowledgmentId,
+    resultStatus: built.ackStatus,
+    counts: built.counts,
+    file: built.filePath || null,
+    fileSha256: built.fileSha256 || null,
+    status: built.status,
   }, null, 2));
 }
 
 async function commandIdentity(pool, options) {
-  const { identity, description } = await loadInputs(pool);
+  const { identity, description } = await loadInputs(pool, { requireManualMode: false });
   const bundle = installation.exportPublicIdentity(identity);
   const directory = options.out == null
     ? path.join(app.getPath('documents'), 'GoldenHopeSync')
@@ -388,91 +358,52 @@ async function commandRegister(pool, options) {
   }, null, 2));
 }
 
-async function commandImport(pool, options) {  const filePath = options.positional[0];
+async function commandImport(pool, options) {
+  const filePath = options.positional[0];
   if (!filePath) throw new Error('An envelope file path is required.');
   const resolved = path.resolve(filePath);
   const buffer = fs.readFileSync(resolved);
-  const { identity, description } = await loadInputs(pool);
+  const apply = options.apply === true;
+  const { identity } = await loadInputs(pool, { requireManualMode: apply });
 
-  const unwrapped = envelope.unwrapInnerPackage(buffer, {
-    recipientPrivateKey: identity.keys.encryption.privateKey,
+  const imported = await exchange.importEnvelope(pool, {
+    buffer,
+    fileName: path.basename(resolved),
+    identity,
+    apply,
   });
-  const registry = await dbRegistry.loadRegistry(pool, { status: 'ACTIVE' });
-  const receiver = {
-    role: description.role,
-    installationId: description.installationId,
-    branchId: description.branchId,
-  };
-  const plan = planImport({
-    header: unwrapped.header,
-    manifest: unwrapped.manifest,
-    events: unwrapped.events,
-    registry,
-    receiver,
-  });
-  if (!plan.ok) {
-    console.log(JSON.stringify({ applied: false, plan }, null, 2));
-    throw new Error(`Import plan rejected the package: ${plan.reason}`);
+  if (!imported.ok) {
+    console.log(JSON.stringify({
+      applied: false,
+      plan: imported.plan,
+      summary: imported.summary,
+    }, null, 2));
+    throw new Error(`Import plan rejected the package: ${imported.reason}`);
   }
 
-  const summary = {
-    file: resolved,
-    fileSha256: crypto.createHash('sha256').update(buffer).digest('hex'),
-    packageId: unwrapped.manifest.packageId,
-    packageType: unwrapped.manifest.packageType,
-    eventCount: unwrapped.events.length,
-    sourceBranchId: plan.sender.branchId,
-    sourceInstallationId: plan.sender.installationId,
-    applied: false,
-  };
-  if (!options.apply) {
-    console.log(JSON.stringify({ ...summary, dryRun: true, orderedEventIds: plan.orderedEvents.map((event) => event.eventId) }, null, 2));
-    return;
-  }
-
-  const staged = await staging.stageInboundPackage(pool, {
-    manifest: unwrapped.manifest,
-    plan,
-    receiver: {
-      installationId: description.installationId,
-      branchId: description.branchId,
-    },
-    file: { fileName: path.basename(resolved), fileSha256: summary.fileSha256 },
-  });
-
-  let result;
-  if (unwrapped.manifest.packageType === 'ACKNOWLEDGMENT') {
-    result = await ackImport.importAcknowledgment(pool, {
-      manifest: unwrapped.manifest,
-      acknowledgment: unwrapped.acknowledgment,
-      receiver: {
-        installationId: description.installationId,
-        branchId: description.branchId,
-      },
-    });
+  const summary = { file: resolved, ...imported.summary };
+  if (imported.dryRun) {
     console.log(JSON.stringify({
       ...summary,
-      applied: true,
-      staged,
-      acknowledgment: result,
+      dryRun: true,
+      orderedEventIds: imported.plan.orderedEvents.map((event) => event.eventId),
     }, null, 2));
     return;
   }
-
-  const [ownerRows] = await pool.execute(
-    'SELECT "Id" FROM branches WHERE "Code" = ? ORDER BY "Id" ASC LIMIT 1',
-    ['MO']
-  );
-  if (ownerRows.length === 0) throw new Error('The Main Office branch (MO) was not found.');
-  const applied = await applyPackage(pool, {
-    packageId: unwrapped.manifest.packageId,
-    ownerBranchId: Number(ownerRows[0].Id),
-  });
+  if (imported.acknowledgment) {
+    console.log(JSON.stringify({
+      ...summary,
+      applied: true,
+      staged: imported.staged,
+      acknowledgment: imported.acknowledgment,
+    }, null, 2));
+    return;
+  }
   console.log(JSON.stringify({
     ...summary,
     applied: true,
-    staged,
-    result: applied,
+    staged: imported.staged,
+    result: imported.result,
   }, null, 2));
 }
 

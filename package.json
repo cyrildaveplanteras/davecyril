@@ -25,6 +25,7 @@
     "test:sync-conflicts": "node scripts/test-sync-conflicts.js",
     "test:sync-envelope": "node scripts/test-sync-envelope.js",
     "test:sync-events": "node scripts/test-sync-events.js",
+    "test:sync-exchange-service": "node scripts/test-sync-exchange-service.js",
     "test:sync-import": "node scripts/test-sync-import.js",
     "test:sync-installation": "node scripts/test-sync-installation.js",
     "test:sync-installation-bootstrap": "node scripts/test-sync-installation-bootstrap.js",
