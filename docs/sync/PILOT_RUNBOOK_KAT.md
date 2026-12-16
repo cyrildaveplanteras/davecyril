@@ -483,3 +483,33 @@ Record for each exchange:
 - apply result (applied/conflicts/rejected), acknowledgment id and result;
 - outbox/package status after closure;
 - any anomaly, with the exact error text.
+
+## 10. Phase 4: automatic folder transport (test data)
+
+Automatic folder transport replaces the manual copy-and-command steps in sections
+5 and 6 with watched `inbox` and `outbox` folders. The operator guide is
+`docs/sync/AUTOMATIC_TRANSPORT_OPERATOR_GUIDE.md`.
+
+Run Phase 4 only on disposable databases with test data, after the manual pilot
+above passes:
+
+1. Confirm `sync.enabled = false` on both installations and keep the manual
+   backups.
+2. Register the verified peer public keys and complete the fingerprint checks in
+   section 3.
+3. Enable transport as Admin on both installations (Settings >
+   Synchronization), type `ENABLE`, and confirm `Running`.
+4. Create one KAT test member and one owner test member routed to KAT.
+5. Verify one package per branch appears in the owner `outbox` and one KAT
+   package appears in the branch `outbox`; owner-local events stay `PENDING`.
+6. Exchange the package files through the shared folder or USB drive and confirm
+   each applies once and receives a clean-import acknowledgment.
+7. Return the acknowledgments and confirm the original packages and outbox rows
+   close as `ACKED`.
+8. Repeat the file once to confirm duplicate imports are no-ops.
+9. Introduce a duplicate AF conflict and confirm it stops without an automatic
+   acknowledgment and appears in `sync_conflicts`.
+10. Disable transport on both installations and confirm `sync.enabled = false`.
+11. Record package ids, digests, counts, acknowledgment ids, log excerpts, and
+    the enable/disable audit rows in the log sheet above.
+
