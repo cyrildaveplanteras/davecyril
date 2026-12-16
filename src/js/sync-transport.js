@@ -500,7 +500,10 @@ const ACKABLE_WHERE = `
   )`;
 
 async function runAckPass(pool, options = {}) {
-  const { identity, peerPlan, folders, limit } = options;
+  const { identity, config, peerPlan, folders, limit } = options;
+  if (config && config.autoAck !== 'clean') {
+    return { candidates: 0, sent: 0, skipped: 0, failed: 0, disabled: true, results: [] };
+  }
   const max = limit == null ? 20 : Number(limit);
   const [rows] = await pool.execute(
     `SELECT p.package_id, p.from_installation_id, p.status
