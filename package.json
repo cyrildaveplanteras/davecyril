@@ -37,6 +37,7 @@
     "test:sync-provision-branch": "node scripts/test-sync-provision-branch.js",
     "test:sync-schema": "node scripts/test-sync-schema.js",
     "test:sync-staging": "node scripts/test-sync-staging.js",
+    "test:sync-service": "node scripts/test-sync-service.js",
     "test:sync-transport": "node scripts/test-sync-transport.js",
     "test:sync-transport-config": "node scripts/test-sync-transport-config.js",
     "test:sync-transport-files": "node scripts/test-sync-transport-files.js",
