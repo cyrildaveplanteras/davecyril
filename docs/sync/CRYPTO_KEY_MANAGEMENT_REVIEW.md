@@ -13,6 +13,14 @@ experience, preferably including Electron/desktop threat models. This packet is
 not a substitute for that review, and the tests listed here are functional
 checks, not a cryptographic audit.
 
+> **Phase 4 addendum (2026-12-16):** automatic folder transport is now
+> implemented (code through `6ccb625`). It changes only when and where the
+> existing export/import/acknowledgment operations run: through a watched local,
+> shared, or USB folder while the Electron app is open. It adds no network,
+> mailbox, or cloud connection, and the envelope, registry, staging, applier, and
+> acknowledgment code paths are unchanged. The reviewer should treat this
+> addendum as in scope; rollout remains gated and `sync.enabled` stays `false`.
+
 ---
 
 ## 1. Purpose and decision requested
@@ -1061,6 +1069,13 @@ migration left business counts and key registry rows unchanged and
 | `npm run test:installation-mode -- --db` | 37 | PASS | Installation-mode branch cutoff, Main Office legacy behavior, branch-scoped access. |
 | `npm run test:electron-smoke` | 36 | PASS | Real IPC handlers on a disposable KAT database; Admin/Encoder permissions, numbering, outbox order; no production database or userData. |
 | **Total** | **1,196** | **PASS** | 1,160 sync/installation checks + 36 Electron smoke checks. |
+
+Phase 4 transport suites (`test:sync-transport-config`, `test:sync-transport-files`,
+`test:sync-exchange-service`, `test:sync-transport`, `test:sync-service`, and the
+extended Electron smoke test) were added after this 1,196-check baseline and are
+not counted in the total. They pass and cover folder configuration and safety,
+two-database export/import/acknowledgment cycles, service lifecycle and timers,
+auto-ack gating, and Admin/Encoder IPC permissions.
 
 These tests demonstrate functional behavior and adversarial cases in the
 implemented code. They do not replace an independent review of the
