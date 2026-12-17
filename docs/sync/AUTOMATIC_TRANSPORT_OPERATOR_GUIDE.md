@@ -170,6 +170,11 @@ Do not work around either gap by editing sync tables or deleting rows manually.
 5. Re-run the normal business smoke tests and `npm run sync:exchange -- status`
    before resuming.
 
+Restoring a backup from **Settings > Backup & Restore** stops transport before
+the database pool is replaced and restarts it against the restored database, so
+the stored `sync.enabled` value takes effect again. Do not toggle transport while
+a restore is running.
+
 ## 9. CLI rules while automatic transport is enabled
 
 The CLI remains the recovery and diagnostic tool. While `sync.enabled = true`:
