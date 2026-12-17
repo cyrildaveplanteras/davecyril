@@ -4255,6 +4255,10 @@ ipcMain.handle('settings:set', async (event, { key, value } = {}) => {
 
 function createSyncTransport() {
   if (syncTransportService) return syncTransportService;
+  // A restore ends the live pool and builds a replacement. Do not let a status
+  // poll or an Admin click recreate the service against the pool that is being
+  // torn down; the restore handler restarts it once the new pool is in place.
+  if (restoreInProgress) return null;
   try {
     syncTransportService = createSyncTransportService({
       pool: db.getPool(),
@@ -4269,6 +4273,29 @@ function createSyncTransport() {
     mainLog(`[SYNC-TRANSPORT] creation failed: ${error.message}`);
   }
   return syncTransportService;
+}
+
+// A database restore ends the live pg pool and replaces the global one. The
+// service keeps the pool wrapper it was created with, so it must be discarded
+// and rebuilt against the restored database instead of reusing ended clients.
+async function stopSyncTransportService() {
+  const service = syncTransportService;
+  syncTransportService = null;
+  if (!service) return;
+  try {
+    await service.stop();
+  } catch (error) {
+    mainLog(`[SYNC-TRANSPORT] stop during database reset failed: ${error.message}`);
+  }
+}
+
+function startSyncTransportService() {
+  const service = createSyncTransport();
+  if (!service) return null;
+  service.start().catch((error) => {
+    mainLog(`[SYNC-TRANSPORT] start failed: ${error.message}`);
+  });
+  return service;
 }
 
 function broadcastSyncTransportStatus(status) {
@@ -4999,6 +5026,7 @@ ipcMain.handle('settings:restore', async (event, { filepath }) => {
     // EXCLUSIVE locks; an open pool lets the sync poll (every 5s) reconnect and
     // queue against those locks, which makes the restore hang ("keeps loading").
     if (syncPollTimer) { try { clearInterval(syncPollTimer); } catch (_) {} syncPollTimer = null; }
+    try { await stopSyncTransportService(); } catch (_) { /* transport already stopped */ }
     try {
       const livePool = db.getPool();
       if (livePool && typeof livePool.end === 'function') { try { await livePool.end(); } catch (_) {} }
@@ -5064,6 +5092,7 @@ ipcMain.handle('settings:restore', async (event, { filepath }) => {
       if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
         setTimeout(() => {
           try { db.resetPool(); } catch (_) { /* pool may already be closed */ }
+          startSyncTransportService();
           try { startSyncPolling(); } catch (_) { /* restart background polling */ }
           if (result.success) {
             try { mainWindow.webContents.reloadIgnoringCache(); } catch (_) {}

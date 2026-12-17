@@ -121,6 +121,17 @@ async function main() {
       > mainSource.indexOf('await bootstrapSyncInstallation({'));
   check('main.js stops the service on quit',
     /before-quit[\s\S]{0,400}syncTransportService\.stop\(\)/.test(mainSource));
+  check('a database restore stops the old transport service before ending the pool',
+    (mainSource.match(/stopSyncTransportService\(/g) || []).length >= 2
+    && /await stopSyncTransportService\(\);[\s\S]{0,160}const livePool = db\.getPool\(\)/.test(mainSource));
+  check('a database restore starts a transport service against the new pool',
+    (mainSource.match(/startSyncTransportService\(/g) || []).length >= 2
+    && /db\.resetPool\(\);[\s\S]{0,120}startSyncTransportService\(\)/.test(mainSource));
+  check('the transport service is discarded on a pool reset',
+    /syncTransportService = null;/.test(mainSource));
+  check('a restore cannot recreate the transport service mid-reset',
+    /function createSyncTransport\(\) \{[\s\S]{0,600}if \(restoreInProgress\) return null;/
+      .test(mainSource));
   check('the transport IPC is Admin-only',
     /function syncTransportAccess\(event\)[\s\S]{0,200}authGuard\(event, \['Admin'\]\)/
       .test(mainSource));
