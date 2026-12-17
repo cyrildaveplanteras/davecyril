@@ -2258,9 +2258,11 @@ git commit -m "docs(sync): add automatic transport operator guide"
 - [x] All new and existing tests pass.
 - [x] Production `sync.enabled` is still `false`.
 - [x] Installer rebuilt only after tests pass.
-      `release/GoldenHope-Setup-1.4.13.exe` was rebuilt on 2026-12-16 from
-      `1a21f05`; it is unsigned because no code-signing certificate is
-      configured. Do not deploy it until the review and pilot gates close.
+      `release/GoldenHope-Setup-1.4.13.exe` was rebuilt on 2026-12-17 from
+      `49a1cf4` (115,015,545 bytes, SHA-256
+      `0AD5E323F5DF8F971ECC4C73CDC071FAC908CAFA0C56702A812513B86294FE51`);
+      it is unsigned because no code-signing certificate is configured. Do not
+      deploy it until the review and pilot gates close.
 - [ ] External cryptographic/key-management review closed with findings resolved
       or accepted.
 - [ ] Katipunan test-data pilot complete on two installations.

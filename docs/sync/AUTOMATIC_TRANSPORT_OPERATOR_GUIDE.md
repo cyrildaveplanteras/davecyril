@@ -22,8 +22,9 @@ Before enabling automatic transport on any installation:
    KM-20 are resolved or formally accepted by the owner.
 2. The installer under `release/` has been rebuilt from the final reviewed
    source. A post-hardening build exists (`GoldenHope-Setup-1.4.13.exe`,
-   unsigned); rebuild it if the review or pilot changes code, and do not deploy
-   it before the gates in this section close.
+   unsigned, built 2026-12-17 from `49a1cf4`); rebuild it if the review or
+   pilot changes code, and do not deploy it before the gates in this section
+   close.
 3. The sync schema is installed (`sync.schema.enabled = true`) and the
    installation identity is present.
 4. Both installations have exchanged and fingerprinted public identity bundles
